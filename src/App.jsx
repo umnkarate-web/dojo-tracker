@@ -240,7 +240,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.6.03";
+const APP_VERSION = "2.8.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -273,20 +273,24 @@ function beltDropdownLabel(i) {
 }
 
 // Parse a belt reference from a CSV string → beltIndex or null
-// Accepts: index number ("3"), belt name ("Green Belt"), kyu label ("6th Kyu"), rank code ("S3","E3")
+// Accepts: rank code ("S6","E3"), kyu label ("6th Kyu", "6 kyu"), belt name ("Green Belt"),
+// or a whole-number belt index ("3" = Green Belt). Specific formats are tried first —
+// parseInt("6th Kyu") is 6, which would wrongly pick index 6 (Brown Belt).
 function parseBeltFromString(str) {
-  if (!str) return null;
-  const s = str.trim();
-  // Plain number
-  const n = parseInt(s);
-  if (!isNaN(n) && n >= 0 && n < BELT_LEVELS.length) return n;
-  // S/E code e.g. "S3", "E6"
-  const codeMatch = s.match(/^[SE](\d+)$/i);
-  if (codeMatch) { const ci = BELT_CODES.indexOf(codeMatch[1]); if (ci>=0) return ci; }
-  // Belt name or kyu label (case-insensitive)
+  const s = String(str || "").trim();
+  if (!s) return null;
+  // 1. Rank code: letter S/E + kyu number, e.g. "S6" → 6th Kyu
+  const code = s.match(/^[SE](\d+)$/i);
+  if (code) { const i = BELT_CODES.indexOf(code[1]); return i >= 0 ? i : null; }
+  // 2. Kyu label in any common spelling: "6th Kyu", "6 kyu", "6Kyu"
+  const kyu = s.match(/^(\d+)\s*(?:st|nd|rd|th)?\s*kyu$/i);
+  if (kyu) { const i = BELT_CODES.indexOf(kyu[1]); return i >= 0 && isKyuRank(i) ? i : null; }
+  // 3. Belt name or rank label, case-insensitive: "Green Belt", "Brown Belt II", "Shodan"
   const lower = s.toLowerCase();
-  const byName = BELT_LEVELS.findIndex(b => b.name.toLowerCase()===lower || b.kyu.toLowerCase()===lower);
+  const byName = BELT_LEVELS.findIndex(b => b.name.toLowerCase() === lower || b.kyu.toLowerCase() === lower);
   if (byName >= 0) return byName;
+  // 4. Whole number only = belt index (0 = White Belt … 17)
+  if (/^\d+$/.test(s)) { const n = parseInt(s, 10); if (n < BELT_LEVELS.length) return n; }
   return null;
 }
 
@@ -576,16 +580,113 @@ function FeeStatusDisplay({ label, amount, fee, waived, border }) {
 }
 
 // ─── CSV Parser ───────────────────────────────────────────────────────────────
+// Quote-aware: values like "Deutsch, Daniel" or "(3rd,2nd,1st Kyu)" stay in ONE column.
+// Also handles escaped quotes (""), CRLF/LF line endings and a leading BOM.
+// Returns an array of objects keyed by lower-cased, space-stripped header names.
 function parseCSV(text) {
-  const lines = text.trim().split("\n");
-  if (lines.length < 2) return [];
-  const headers = lines[0].split(",").map(h => h.trim().toLowerCase().replace(/\s+/g,""));
-  return lines.slice(1).map(line => {
-    const vals = line.split(",").map(v => v.trim());
+  const src = String(text || "").replace(/^\uFEFF/, "");
+  const table = [];
+  let row = [], cur = "", inQ = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inQ) {
+      if (ch === '"') { if (src[i + 1] === '"') { cur += '"'; i++; } else inQ = false; }
+      else cur += ch;
+    } else if (ch === '"') inQ = true;
+    else if (ch === ",") { row.push(cur); cur = ""; }
+    else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && src[i + 1] === "\n") i++;
+      row.push(cur); cur = ""; table.push(row); row = [];
+    } else cur += ch;
+  }
+  row.push(cur); table.push(row);
+  const rows = table.filter(r => r.some(v => v.trim()));          // drop blank lines
+  if (rows.length < 2) return [];
+  const headers = rows[0].map(h => h.trim().toLowerCase().replace(/\s+/g, ""));
+  return rows.slice(1).map(vals => {
     const obj = {};
-    headers.forEach((h, i) => { obj[h] = vals[i] || ""; });
+    headers.forEach((h, i) => { obj[h] = (vals[i] || "").trim(); });
     return obj;
-  }).filter(r => Object.values(r).some(v => v));
+  });
+}
+
+// ─── Tournament Results Import ────────────────────────────────────────────────
+// CSV columns: division, place, name, dojo — only "name" is required.
+// name is "Last, First"; plain "First Last" is accepted too. Blank columns are ignored.
+const normName = s => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+
+// "Deutsch, Daniel" → "Daniel Deutsch"; a name without a comma is returned unchanged
+function flipLastFirst(raw) {
+  const s = String(raw || "").replace(/\s+/g, " ").trim();
+  const i = s.indexOf(",");
+  if (i === -1) return s;
+  const last = s.slice(0, i).trim(), first = s.slice(i + 1).trim();
+  return first ? `${first} ${last}` : last;
+}
+
+// Find exactly ONE member for a CSV name. Order: exact full name, then
+// first word of first name + last word of last name. Returns
+// { member } | { ambiguous: true } | null — never guesses between several people.
+function findMemberByCsvName(raw, members) {
+  const full = normName(flipLastFirst(raw));
+  if (!full) return null;
+  const exact = members.filter(m => normName(m.name) === full);
+  if (exact.length === 1) return { member: exact[0] };
+  if (exact.length > 1)  return { ambiguous: true };
+  const p = full.split(" ");
+  const loose = members.filter(m => {
+    const q = normName(m.name).split(" ");
+    return q.length > 1 && p.length > 1 && q[0] === p[0] && q[q.length - 1] === p[p.length - 1];
+  });
+  if (loose.length === 1) return { member: loose[0] };
+  if (loose.length > 1)  return { ambiguous: true };
+  return null;
+}
+
+// Turn CSV rows into event participants. A student on several rows gets several
+// placements. Safe to re-run on the same file: identical (place, division) pairs are
+// not added twice. Only places 1–4 carry points; any other place value is ignored.
+function importTournamentRows(rows, members, existing, defaultHours) {
+  const participants = { ...existing };
+  const touched = new Set(), isNew = new Set();
+  const notFound = [], ambiguous = [];
+  let placementsAdded = 0, ignoredPlaces = 0;
+
+  rows.forEach(row => {
+    const rawName = (row.name || row.student || "").trim();
+    if (!rawName) return;                                    // name is the only required column
+    const hit = findMemberByCsvName(rawName, members);
+    const dojo = (row.dojo || "").trim();
+    if (!hit)           { notFound.push(dojo ? `${rawName} (${dojo})` : rawName); return; }
+    if (hit.ambiguous)  { ambiguous.push(rawName); return; }
+
+    const uid  = hit.member.id;
+    const base = participants[uid] || { attended: true, hoursAttended: defaultHours };
+    if (!participants[uid]) isNew.add(uid);
+    const placements = [...getParticipantPlacements(base)];
+
+    const place    = parseInt(row.place || row.placement, 10);   // "1" and "1.0" both work
+    const category = (row.division || row.category || "").trim() || null;
+    if (!isNaN(place)) {
+      if (place >= 1 && place <= 4) {
+        if (!placements.some(p => p.placement === place && (p.category || null) === category)) {
+          placements.push({ placement: place, category });
+          placementsAdded++;
+        }
+      } else ignoredPlaces++;
+    }
+    participants[uid] = {
+      ...base, attended: true, placements,
+      placement: placements[0]?.placement || null,           // flat copy for older readers
+      category:  placements[0]?.category  || null,
+    };
+    touched.add(uid);
+  });
+
+  return {
+    participants, notFound, ambiguous, placementsAdded, ignoredPlaces,
+    newCount: isNew.size, updatedCount: touched.size - isNew.size,
+  };
 }
 
 // ─── Main App ─────────────────────────────────────────────────────────────────
@@ -1185,8 +1286,21 @@ function TrainingDaysView({ trainingDays, setTrainingDays, students, profile, is
 
 // ─── Events ───────────────────────────────────────────────────────────────────
 function EventsView({ events, setEvents, students, setStudents, profile, isInstructor, showToast, db }) {
-  const [subview, setSubview] = useState("list"); // list | add
+  const [subview,   setSubview]   = useState("list"); // list | add
   const [editingEv, setEditingEv] = useState(null);
+  const [sortBy,    setSortBy]    = useState("first"); // first | last
+  const [sortDir,   setSortDir]   = useState("asc");   // asc | desc
+
+  // Sort a uid list by member name
+  const sortParticipants = (entries) => {
+    const firstName = n => n?.trim().split(" ")[0] || "";
+    const lastName  = n => n?.trim().split(" ").slice(-1)[0] || "";
+    return [...entries].sort(([,, a], [,, b]) => {
+      const aName = sortBy === "last" ? lastName(a) : firstName(a);
+      const bName = sortBy === "last" ? lastName(b) : firstName(b);
+      return sortDir === "asc" ? aName.localeCompare(bName) : bName.localeCompare(aName);
+    });
+  };
 
   // ── List
   const today = getLocalToday();
@@ -1218,9 +1332,17 @@ Traditional Karatedo Academy at UMN`);
 
   if (subview === "list") return (
     <div>
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:18}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
         <h2 style={{margin:0,fontSize:22,fontWeight:800}}>Events</h2>
         {isInstructor && <Btn onClick={()=>setSubview("add")}>+ Add Event</Btn>}
+      </div>
+      {/* Participant sort controls */}
+      <div style={{display:"flex",gap:6,marginBottom:14}}>
+        {[["first","First Name"],["last","Last Name"]].map(([k,l])=>(
+          <button key={k} onClick={()=>{ if(sortBy===k){setSortDir(d=>d==="asc"?"desc":"asc");}else{setSortBy(k);setSortDir("asc");} }} style={{flex:1,background:sortBy===k?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.05)",border:sortBy===k?"1px solid rgba(200,160,74,0.5)":"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:sortBy===k?"#C8A04A":"#bbb",padding:"6px 4px",cursor:"pointer",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>
+            {l}{sortBy===k?(sortDir==="asc"?" ↑":" ↓"):""}
+          </button>
+        ))}
       </div>
       {events.map(ev => {
         const count = Object.values(ev.participants||{}).filter(p=>p.attended).length;
@@ -1260,13 +1382,20 @@ Traditional Karatedo Academy at UMN`);
             {!isInstructor && !myStatus?.attended && <div style={{fontSize:12,color:"#bbb",marginTop:4}}>You did not attend this event.</div>}
             {isInstructor && count > 0 && (
               <div style={{marginTop:10,borderTop:"1px solid rgba(255,255,255,0.07)",paddingTop:10}}>
-                {Object.entries(ev.participants||{}).filter(([,p])=>p.attended).map(([uid,p])=>{
+                {sortParticipants(
+                  Object.entries(ev.participants||{})
+                    .filter(([,p])=>p.attended)
+                    .map(([uid,p])=>{
+                      const s = students.find(st=>st.id===uid);
+                      return [uid, p, s?.name||""];
+                    })
+                ).map(([uid,p])=>{
                   const s = students.find(st=>st.id===uid);
                   if (!s) return null;
                   const pts = parseFloat(p.hoursAttended||ev.hours||0) + getParticipantPtBonus(p, ev.isCompetition);
                   return (
                     <div key={uid} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"4px 0",fontSize:12}}>
-                      <span>{s.name}{p.category?<span style={{color:"#ccc"}}> · {p.category}</span>:""}</span>
+                      <span>{s.name}</span>
                       <div style={{textAlign:"right"}}>
                         {getParticipantPlacements(p).map((pl,i)=><span key={i} style={{color:"#C8A04A",marginRight:8}}>🏅 {pl.placement}{["st","nd","rd","th"][pl.placement-1]}{pl.category?" "+pl.category:""}</span>)}
                         <span style={{color:"#4ade80"}}>+{pts.toFixed(0)} pts</span>
@@ -1320,6 +1449,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
   const [editingUid, setEditingUid] = useState(null);   // uid being edited in participant list
   const [editPlacements, setEditPlacements] = useState([]);
   const [csvText, setCsvText] = useState("");
+  const [csvReport, setCsvReport] = useState(null);   // result summary shown after a bulk import
   const [busy, setBusy] = useState(false);
 
   const addPlacementToList = () => {
@@ -1361,17 +1491,41 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
 
   const handleCSV = () => {
     const rows = parseCSV(csvText);
+    setCsvReport(null);
+    if (!rows.length) { showToast("No data rows found in this CSV","error"); return; }
+
+    // ── Regular event / tournament results — columns: division, place, name, dojo
+    if (form.type !== "rankExam") {
+      const r = importTournamentRows(rows, students, participants, parseFloat(form.hours)||0);
+      setParticipants(r.participants);
+      setCsvReport({
+        newCount: r.newCount, updatedCount: r.updatedCount, placements: r.placementsAdded,
+        notFound: r.notFound, ambiguous: r.ambiguous, ignoredPlaces: r.ignoredPlaces,
+        noPoints: r.placementsAdded > 0 && !form.isCompetition,
+      });
+      const total = r.newCount + r.updatedCount;
+      showToast(total
+        ? `✅ ${total} member${total!==1?"s":""} imported · ${r.placementsAdded} placement${r.placementsAdded!==1?"s":""}`
+        : "No members matched — see the list below", total ? "success" : "error");
+      setCsvText("");
+      return;
+    }
+
+    // ── Rank exam — columns: student, current_rank, result, total_fee (logic unchanged)
     let added=0, notFound=[], errors=[];
     const newP = {...participants};
 
     rows.forEach(row => {
-      // Identify the student by name or email (column header "student" or "name" or "email")
+      // Identify the student by email, or by name as "Last, First" / "First Last"
+      // (column header "student", "name" or "email"). Never guesses between two people.
       const emailVal = (row.email||row.student||"").toLowerCase().trim();
-      const nameVal  = (row.name ||row.student||"").toLowerCase().trim();
-      const student  = students.find(s =>
-        (emailVal && s.email?.toLowerCase()===emailVal) ||
-        (nameVal  && s.name?.toLowerCase()===nameVal)
-      );
+      const nameVal  = (row.name ||row.student||"").trim();
+      let student = emailVal.includes("@") ? students.find(s => s.email?.toLowerCase()===emailVal) : null;
+      if (!student && nameVal) {
+        const hit = findMemberByCsvName(nameVal, students);
+        if (hit?.ambiguous) { errors.push(`${nameVal}: more than one member fits — skipped`); return; }
+        student = hit?.member;
+      }
       if (!student) { notFound.push(row.student||row.email||row.name||"unknown"); return; }
 
       if (form.type === "rankExam") {
@@ -1390,14 +1544,6 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
           examBeltIndex: beltIdx,
           result,
           examFee: feeAmt || null,
-        };
-      } else {
-        // Regular event CSV columns: name, email, placement, category
-        newP[student.id] = {
-          attended: true,
-          hoursAttended: parseFloat(form.hours)||0,
-          placement: parseInt(row.placement)||null,
-          category: (row.category||"").trim()||null,
         };
       }
       added++;
@@ -1584,23 +1730,56 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
                 <InfoBox type="info">
                   <strong>Rank Exam CSV columns:</strong><br/>
                   <code style={{fontSize:11}}>student, current_rank, result, total_fee</code><br/><br/>
-                  <strong>student:</strong> name or email address<br/>
-                  <strong>current_rank:</strong> belt name (e.g. <code style={{fontSize:11}}>Green Belt</code>), kyu label (<code style={{fontSize:11}}>6th Kyu</code>), or index number (0–8)<br/>
+                  <strong>student:</strong> <code style={{fontSize:11}}>Last, First</code> (e.g. <code style={{fontSize:11}}>Hsu, Isaac</code>), <code style={{fontSize:11}}>First Last</code>, or email address<br/>
+                  <strong>current_rank:</strong> the <strong>belt level being tested</strong> (not the student's current belt) — belt name (<code style={{fontSize:11}}>Green Belt</code>), kyu label (<code style={{fontSize:11}}>6th Kyu</code>) or code (<code style={{fontSize:11}}>S6</code>). A bare number is a belt index: 0 = White … 8 = Brown III<br/>
                   <strong>result:</strong> <code style={{fontSize:11}}>S</code> (Satisfactory) or <code style={{fontSize:11}}>E</code> (Exceeding)<br/>
                   <strong>total_fee:</strong> exam fee collected (e.g. <code style={{fontSize:11}}>25</code>)
                 </InfoBox>
               ) : (
                 <InfoBox type="info">
-                  CSV columns: <code style={{fontSize:11}}>name, email, placement, category</code><br/>
-                  Leave placement/category blank for non-placers.
+                  <strong>Tournament results CSV columns:</strong><br/>
+                  <code style={{fontSize:11}}>division, place, name, dojo</code><br/><br/>
+                  <strong>name</strong> (required): <code style={{fontSize:11}}>Last, First</code> — e.g. <code style={{fontSize:11}}>Deutsch, Daniel</code><br/>
+                  <strong>place:</strong> 1–4. Blank = attendance only<br/>
+                  <strong>division:</strong> saved as the placement category<br/>
+                  <strong>dojo:</strong> shown in the results list only<br/><br/>
+                  Blank columns are ignored. A student on several rows gets several placements. Re-importing the same file will not duplicate them.<br/>
+                  From Numbers: <strong>File → Export To → CSV</strong>.
                 </InfoBox>
               )}
               <div style={{marginBottom:10}}>
                 <label style={{display:"block",fontSize:12,color:"#C8A04A",marginBottom:4,fontWeight:600,letterSpacing:"0.08em",textTransform:"uppercase"}}>Upload CSV</label>
-                <input type="file" accept=".csv" onChange={e=>{ const f=e.target.files[0]; if(!f)return; const r=new FileReader(); r.onload=ev=>setCsvText(ev.target.result); r.readAsText(f); }} style={{color:"#fff",fontSize:13}} />
+                <input type="file" accept=".csv" onChange={e=>{ const f=e.target.files[0]; if(!f)return; setCsvReport(null); const r=new FileReader(); r.onload=ev=>setCsvText(ev.target.result); r.readAsText(f); }} style={{color:"#fff",fontSize:13}} />
               </div>
               {csvText && <div style={{background:"rgba(0,0,0,0.3)",borderRadius:8,padding:10,marginBottom:10,fontSize:11,color:"#ccc",maxHeight:100,overflowY:"auto",fontFamily:"monospace"}}>{csvText.slice(0,300)}</div>}
               <Btn onClick={handleCSV} disabled={!csvText} style={{width:"100%"}}>Import from CSV</Btn>
+
+              {/* Import results — stays on screen so unmatched names can be fixed */}
+              {csvReport && (
+                <div style={{marginTop:12}}>
+                  <InfoBox type={csvReport.newCount+csvReport.updatedCount>0?"success":"error"}>
+                    ✅ {csvReport.newCount} added · {csvReport.updatedCount} updated · {csvReport.placements} placement{csvReport.placements!==1?"s":""} imported
+                  </InfoBox>
+                  {csvReport.noPoints && (
+                    <InfoBox type="warn">This event is not marked <strong>Competition</strong>, so placements will earn no points. Go back to Step 1 and tick Competition.</InfoBox>
+                  )}
+                  {csvReport.notFound.length>0 && (
+                    <InfoBox type="warn">
+                      <strong>Not matched ({csvReport.notFound.length}) — not in the member list:</strong><br/>
+                      {csvReport.notFound.join(" · ")}
+                    </InfoBox>
+                  )}
+                  {csvReport.ambiguous.length>0 && (
+                    <InfoBox type="error">
+                      <strong>Skipped — more than one member fits ({csvReport.ambiguous.length}):</strong><br/>
+                      {csvReport.ambiguous.join(" · ")}
+                    </InfoBox>
+                  )}
+                  {csvReport.ignoredPlaces>0 && (
+                    <InfoBox type="info">{csvReport.ignoredPlaces} row{csvReport.ignoredPlaces!==1?"s":""} had a place outside 1–4; attendance recorded, no placement.</InfoBox>
+                  )}
+                </div>
+              )}
             </Card>
           )}
 
