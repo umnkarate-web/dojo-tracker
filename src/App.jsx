@@ -240,7 +240,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.8.01";
+const APP_VERSION = "2.10.00";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1290,6 +1290,9 @@ function EventsView({ events, setEvents, students, setStudents, profile, isInstr
   const [editingEv, setEditingEv] = useState(null);
   const [sortBy,    setSortBy]    = useState("first"); // first | last
   const [sortDir,   setSortDir]   = useState("asc");   // asc | desc
+  // Per-event expand/collapse. Holds only events the user has tapped; every other event
+  // follows the default: the most recent event is open, all others are closed.
+  const [toggled,   setToggled]   = useState({});      // { [eventId]: true | false }
 
   // Sort a uid list by member name
   const sortParticipants = (entries) => {
@@ -1304,6 +1307,12 @@ function EventsView({ events, setEvents, students, setStudents, profile, isInstr
 
   // ── List
   const today = getLocalToday();
+
+  // Newest event BY DATE (list order isn't reliable: a newly added event is placed first
+  // even if its date is older). Ties keep the first one found.
+  const latestId = events.reduce((best, e) => (!best || (e.date || "") > (best.date || "") ? e : best), null)?.id;
+  const isOpen = id => (id in toggled ? toggled[id] : id === latestId);
+  const toggleEvent = id => setToggled(t => ({ ...t, [id]: !(id in t ? t[id] : id === latestId) }));
 
   // Send event participation email to all active members + instructors
   const sendEventNotification = ev => {
@@ -1349,13 +1358,31 @@ Traditional Karatedo Academy at UMN`);
         const myStatus = ev.participants?.[profile.id];
         const myPts = myStatus?.attended ? (parseFloat(myStatus.hoursAttended||ev.hours||0) + getParticipantPtBonus(myStatus, ev.isCompetition)) : 0;
         const isFuture = ev.date >= today;
+        // Nothing to collapse for an instructor on an event with no attendees
+        const hasDetail = isInstructor ? count > 0 : true;
+        const open = isOpen(ev.id);
         return (
           <Card key={ev.id} style={{marginBottom:12}}>
-            <div style={{display:"flex",justifyContent:"space-between",marginBottom:6}}>
-              <div>
-                <div style={{fontWeight:800,fontSize:15}}>{ev.name}</div>
+            <div style={{display:"flex",justifyContent:"space-between",marginBottom:hasDetail && !open ? 0 : 6}}>
+              <div
+                style={{flex:1,minWidth:0,cursor:hasDetail?"pointer":"default",userSelect:"none"}}
+                onClick={hasDetail ? ()=>toggleEvent(ev.id) : undefined}
+                role={hasDetail ? "button" : undefined}
+                aria-expanded={hasDetail ? open : undefined}
+              >
+                <div style={{display:"flex",alignItems:"center",gap:6}}>
+                  <span style={{fontWeight:800,fontSize:15}}>{ev.name}</span>
+                  {hasDetail && <span style={{color:"#ccc",fontSize:14,display:"inline-block",transition:"transform 0.2s",transform:open?"rotate(0deg)":"rotate(-90deg)"}}>⌄</span>}
+                </div>
                 <div style={{fontSize:12,color:"#ccc"}}>{ev.date} · {ev.hours}h{ev.isCompetition?" 🏆 Competition":""}</div>
                 <div style={{fontSize:12,color:"#4ade80",marginTop:2}}>{ev.hours} attendance pts{ev.isCompetition?" + placement bonus":""}</div>
+                {/* Students/managers: show the result even when the card is collapsed.
+                    Hidden when open (the detail panel says the same) and for events not attended. */}
+                {!isInstructor && !open && myStatus?.attended && (
+                  <div style={{display:"inline-block",marginTop:5,background:"rgba(74,222,128,0.12)",border:"1px solid rgba(74,222,128,0.3)",borderRadius:10,padding:"1px 9px",fontSize:11,fontWeight:700,color:"#4ade80"}}>
+                    ✅ Attended{myPts > 0 ? ` · +${myPts.toFixed(0)} pts` : ""}
+                  </div>
+                )}
               </div>
               <div style={{textAlign:"right"}}>
                 <div style={{fontSize:12,color:"#ddd"}}>{count} attended</div>
@@ -1370,6 +1397,7 @@ Traditional Karatedo Academy at UMN`);
                 )}
               </div>
             </div>
+            {open && (<>
             {!isInstructor && myStatus?.attended && (
               <div style={{background:"rgba(200,160,74,0.1)",border:"1px solid rgba(200,160,74,0.2)",borderRadius:8,padding:"8px 12px",marginTop:8}}>
                 <div style={{fontSize:13,color:"#4ade80",fontWeight:600}}>✅ You attended · {myStatus.hoursAttended||ev.hours}h</div>
@@ -1405,6 +1433,7 @@ Traditional Karatedo Academy at UMN`);
                 })}
               </div>
             )}
+            </>)}
           </Card>
         );
       })}
