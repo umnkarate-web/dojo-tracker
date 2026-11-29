@@ -8,7 +8,7 @@ import {
 import {
   getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
   collection, getDocs, serverTimestamp, runTransaction,
-  arrayUnion, arrayRemove, increment,
+  arrayUnion, arrayRemove, increment, deleteField,
 } from "firebase/firestore";
 
 // ─── Firebase ─────────────────────────────────────────────────────────────────
@@ -32,6 +32,92 @@ const secondaryApp = initializeApp({
 const auth = getAuth(firebaseApp);
 const secondaryAuth = getAuth(secondaryApp);
 const db = getFirestore(firebaseApp);
+
+// ─── Private member data ──────────────────────────────────────────────────────
+// email, phone and date of birth live in userPrivate/{uid}, which only instructors,
+// managers and the member themselves can read (see firestore.rules). The public member
+// record (users/{uid}) holds everything else. In the app a member is one merged object.
+const PRIVATE_FIELDS = ["email", "phone", "dob"];
+
+function splitPrivate(data) {
+  const pub = {}, priv = {};
+  Object.entries(data || {}).forEach(([k, v]) => {
+    if (v === undefined) return;                                   // Firestore rejects undefined
+    (PRIVATE_FIELDS.includes(k) ? priv : pub)[k] = v;
+  });
+  return { pub, priv };
+}
+
+// Save a member: private fields to userPrivate, the rest to users. Any private field is also
+// removed from the public record, so nothing lingers where everyone can read it.
+async function saveMember(db, uid, data, { create = false } = {}) {
+  const { pub, priv } = splitPrivate(data);
+  const hasPriv = Object.keys(priv).length > 0;
+  if (create) {
+    await setDoc(doc(db, "users", uid), pub);                      // first: the rules look up the new member's role
+    if (hasPriv) await setDoc(doc(db, "userPrivate", uid), priv, { merge: true });
+    return;
+  }
+  if (hasPriv) await setDoc(doc(db, "userPrivate", uid), priv, { merge: true });   // first: never lose data
+  const upd = { ...pub };
+  Object.keys(priv).forEach(k => { upd[k] = deleteField(); });
+  if (Object.keys(upd).length) await updateDoc(doc(db, "users", uid), upd);
+}
+
+// The signed-in member's own record: public fields + their private fields
+async function fetchProfile(db, uid) {
+  const s = await getDoc(doc(db, "users", uid));
+  if (!s.exists()) return null;
+  let priv = {};
+  try { const p = await getDoc(doc(db, "userPrivate", uid)); if (p.exists()) priv = p.data(); } catch (e) { /* not readable: keep public fields */ }
+  return { id: uid, ...s.data(), ...priv };
+}
+
+// Members list. Instructors/managers get everyone's private fields; a member gets only their own.
+async function mergePrivate(db, users, myUid) {
+  const me = users.find(u => u.id === myUid);
+  const staff = me && (me.role === "instructor" || me.role === "manager");
+  const priv = {};
+  try {
+    if (staff) (await getDocs(collection(db, "userPrivate"))).docs.forEach(d => { priv[d.id] = d.data(); });
+    else if (myUid) { const s = await getDoc(doc(db, "userPrivate", myUid)); if (s.exists()) priv[myUid] = s.data(); }
+  } catch (e) { /* private data unavailable: continue with public fields only */ }
+  return users.map(u => ({ ...u, ...(priv[u.id] || {}) }));
+}
+
+// One-time move of existing phone / DOB / email out of the public records. Safe to run again.
+async function migratePrivateFields(db) {
+  const snap = await getDocs(collection(db, "users"));
+  let moved = 0, already = 0; const failed = [];
+  for (const d of snap.docs) {
+    const data = d.data(); const legacy = {};
+    PRIVATE_FIELDS.forEach(k => { if (data[k] !== undefined && data[k] !== null) legacy[k] = data[k]; });
+    if (!Object.keys(legacy).length) { already++; continue; }
+    try {
+      const ps = await getDoc(doc(db, "userPrivate", d.id));
+      await setDoc(doc(db, "userPrivate", d.id), { ...legacy, ...(ps.exists() ? ps.data() : {}) }, { merge: true });   // a value already saved privately wins
+      const del = {}; Object.keys(legacy).forEach(k => { del[k] = deleteField(); });
+      await updateDoc(doc(db, "users", d.id), del);
+      moved++;
+    } catch (e) { failed.push(`${data.name || d.id}: ${e.message}`); }
+  }
+  return { moved, already, failed };
+}
+
+// Phone / date-of-birth checks. Returns an error message or "" when fine (blank is fine).
+function validateContact({ phone, dob }, today) {
+  const p = String(phone || "").trim();
+  if (p) {
+    const digits = p.replace(/\D/g, "");
+    if (!/^[0-9+()\-.\s]+$/.test(p) || digits.length < 7 || digits.length > 15) return "Phone number looks wrong — use digits, e.g. (612) 555-0100";
+  }
+  const d = String(dob || "").trim();
+  if (d) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || isNaN(new Date(d).getTime())) return "Enter the date of birth as a full date";
+    if (d < "1900-01-01" || d > (today || getLocalToday())) return "Date of birth must be between 1900 and today";
+  }
+  return "";
+}
 
 // ─── Local Date Helper (fixes UTC timezone bug) ───────────────────────────────
 function getLocalToday() {
@@ -120,6 +206,15 @@ function getFeeSchedule(dojoSettings) {
 }
 function getAakfFees(dojoSettings) {
   return dojoSettings?.aakfFees || DEFAULT_AAKF_FEES;
+}
+// Rank-exam fee, by the belt level being tested (index 1 = 8th Kyu … 8 = 1st Kyu).
+const DEFAULT_EXAM_FEES = { 1:"10", 2:"20", 3:"20", 4:"20", 5:"20", 6:"20", 7:"20", 8:"20" };
+function getExamFees(dojoSettings) {
+  return { ...DEFAULT_EXAM_FEES, ...(dojoSettings?.examFees || {}) };
+}
+function getExamFee(dojoSettings, testedIdx) {
+  const v = parseFloat(getExamFees(dojoSettings)[testedIdx]);
+  return isNaN(v) ? null : v;
 }
 // Return the fee schedule row for this member (legacy fallback)
 function getMemberFeeRow(member, dojoSettings) {
@@ -240,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.10.00";
+const APP_VERSION = "2.12.00";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -248,7 +343,8 @@ const BELT_CODES = [
   "10","8","7","6","5","4","3","2","1",
   "Shodan","Nidan","Sandan","Yondan","Godan","Rokudan","Shichidan","Hachidan","Kudan"
 ];
-// S = Satisfactory (passed), E = Exceeding (passed with distinction)
+// S = Satisfactory, E = Excellent. The NUMBER in the code is the rank level held after the exam:
+// testing 8th Kyu → 7th Kyu: pass = S7 / E7, not passing = S8 / E8 (still 8th Kyu).
 // S/E modifiers only apply to Kyu ranks (beltIndex 0–8)
 // Black belt ranks (beltIndex 9+) use rank name only
 
@@ -318,6 +414,169 @@ function calcPromotion(currentBeltIndex, examBeltIndex, result) {
   return { promoted: true, newBeltIndex: examBeltIndex, levelsAdvanced };
 }
 
+// ─── Rank-exam results ────────────────────────────────────────────────────────
+// A participant is { attended, examBeltIndex (level tested), result "S"|"E"|null,
+//   passed true|false|null, examFee, examFeePaid, processed, fromBeltIndex }.
+// The number in a code is the rank held AFTER the exam: testing 8th→7th Kyu,
+// pass = S7/E7, not passing = S8/E8. "passed" is set by which code the instructor taps.
+
+// Belt index found in free text: "5th kyu Purple belt", "$20/Purple 4th kyu", "White belt", "S6"
+function findBeltInText(str) {
+  const s = String(str || "").trim();
+  if (!s) return null;
+  const direct = parseBeltFromString(s);
+  if (direct != null) return direct;
+  const k = s.match(/(\d+)\s*(?:st|nd|rd|th)?\s*kyu/i);
+  if (k) { const i = BELT_CODES.indexOf(k[1]); return i >= 0 && isKyuRank(i) ? i : null; }
+  return /white/i.test(s) ? 0 : null;
+}
+
+// The rank the student held when the exam started. Before processing that is simply their
+// current belt; afterwards it is the snapshot stored at processing (legacy events: rebuilt from rankHistory).
+function resolveExamFromIdx(p, student, examDate) {
+  if (!p?.processed) return student?.beltIndex || 0;
+  if (p.fromBeltIndex != null) return Number(p.fromBeltIndex);
+  const e = (student?.rankHistory || []).find(r => r.date === examDate && r.beltTested === Number(p.examBeltIndex));
+  if (e?.promoted) return Number(p.examBeltIndex) - (e.levelsAdvanced || 1);
+  return student?.beltIndex || 0;
+}
+
+// Exam code a student holds at a rank level (latest matching rankHistory code before the exam, else "S"+level)
+function currentExamCode(student, fromIdx, beforeDate) {
+  if (!isKyuRank(fromIdx)) return BELT_LEVELS[fromIdx]?.kyu || "";
+  const num = BELT_CODES[fromIdx];
+  const hit = [...(student?.rankHistory || [])]
+    .filter(r => !beforeDate || (r.date || "") < beforeDate)
+    .sort((a, b) => (b.date || "").localeCompare(a.date || ""))
+    .find(r => /^[SE]\d+$/.test(r.code || "") && r.code.slice(1) === num);
+  return hit ? hit.code : `S${num}`;
+}
+
+function examOutcome(p, student, examDate) {
+  const fromIdx = resolveExamFromIdx(p, student, examDate);
+  const tested = p?.examBeltIndex == null ? null : Number(p.examBeltIndex);
+  const hasResult = !!p?.result && tested != null;
+  const passed = hasResult && p.passed !== false && calcPromotion(fromIdx, tested, p.result).promoted;
+  const resultIdx = passed ? tested : fromIdx;
+  const currentCode = currentExamCode(student, fromIdx, examDate);
+  return { fromIdx, tested, hasResult, passed, resultIdx, currentCode,
+           resultCode: hasResult ? getRankCode(resultIdx, p.result) : currentCode };
+}
+
+// "S" | "E" | code such as "S7" → { letter, num } (num null for a bare letter)
+function parseExamResult(raw) {
+  const m = String(raw || "").trim().toUpperCase().match(/^([SE])(\d+)?$/);
+  return m ? { letter: m[1], num: m[2] || null } : null;
+}
+// "$20/Purple 4th kyu" → { fee: 20, level: "Purple 4th kyu" }
+function parseExamCost(str) {
+  const s = String(str || "").trim();
+  if (!s) return { fee: null, level: "" };
+  const m = s.match(/^\$?\s*(\d+(?:\.\d+)?)\s*(?:\/\s*(.*))?$/);
+  return m ? { fee: parseFloat(m[1]), level: (m[2] || "").trim() } : { fee: null, level: s };
+}
+// Paid column: an amount above 0, or yes/y/true/paid/x/✓. 0 and blank = unpaid.
+function parseExamPaid(v) {
+  const s = String(v ?? "").trim().toLowerCase();
+  if (!s) return false;
+  const n = parseFloat(s.replace(/[^0-9.]/g, ""));
+  if (!isNaN(n) && /\d/.test(s)) return n > 0;
+  return ["y", "yes", "true", "paid", "x", "✓", "✔"].includes(s);
+}
+
+// Rank-exam CSV → participants. Understands the Google-Forms response sheet
+// (First Name, Last Name, Your Current Rank, Email, Cost "$20/Purple 4th kyu", Paid) and the
+// older student, current_rank (level tested), result, total_fee layout. Never guesses between duplicates.
+function importRankExamRows(rows, members, existing, dojoSettings) {
+  const participants = { ...existing };
+  const rep = { added: 0, updated: 0, notFound: [], ambiguous: [], errors: [], notes: [], skippedProcessed: [] };
+  rows.forEach(row => {
+    const first = (row.firstname || "").trim(), last = (row.lastname || "").trim();
+    const nameVal = (first || last) ? `${first} ${last}`.trim() : (row.name || row.student || "").trim();
+    const emailVal = (row.email || row.student || "").toLowerCase().trim();
+    if (!nameVal && !emailVal) return;
+    let student = emailVal.includes("@") ? members.find(s => s.email?.toLowerCase() === emailVal) : null;
+    if (!student && nameVal && !nameVal.includes("@")) {
+      const hit = findMemberByCsvName(nameVal, members);
+      if (hit?.ambiguous) { rep.ambiguous.push(nameVal); return; }
+      student = hit?.member;
+    }
+    if (!student) { rep.notFound.push(nameVal || emailVal); return; }
+
+    const from = student.beltIndex || 0;
+    if (!isKyuRank(from)) { rep.errors.push(`${student.name}: black belts are not tested with S/E codes`); return; }
+    const prev = participants[student.id];
+    if (prev?.processed) { rep.skippedProcessed.push(student.name); return; }
+
+    // Level tested: Cost text > current_rank column (older format) > the level in the result code > next belt
+    const cost = parseExamCost(row.cost);
+    const res = (row.result || row.resultrank || "").trim() ? parseExamResult(row.result || row.resultrank) : null;
+    if ((row.result || row.resultrank || "").trim() && !res) { rep.errors.push(`${student.name}: result must be S, E or a code like S7 — got "${row.result || row.resultrank}"`); return; }
+    let tested = findBeltInText(cost.level);
+    if (tested == null) tested = findBeltInText(row.current_rank || row.currentrank || row.rank);
+    if (tested == null && res?.num) { const i = BELT_CODES.indexOf(res.num); if (i > from && isKyuRank(i)) tested = i; }
+    let defaulted = false;
+    if (tested == null) {
+      if (from >= 8) { rep.errors.push(`${student.name}: 1st Kyu tests for Shodan — no S/E code applies`); return; }
+      tested = from + 1; defaulted = true;
+    }
+    if (!isKyuRank(tested)) { rep.errors.push(`${student.name}: rank exams with S/E codes are for Kyu levels only`); return; }
+    if (defaulted) rep.notes.push(`${student.name}: no level on the form — set to ${BELT_LEVELS[tested].kyu}`);
+
+    let passed = null;
+    if (res?.num) {
+      const i = BELT_CODES.indexOf(res.num);
+      if (i === tested) passed = true;
+      else if (i === from) passed = false;
+      else { rep.errors.push(`${student.name}: ${res.letter}${res.num} fits neither the current rank nor the level tested`); return; }
+      if (passed && !calcPromotion(from, tested, res.letter).promoted) {
+        rep.errors.push(`${student.name}: ${res.letter}${res.num} is not a valid pass from ${BELT_LEVELS[from].kyu} (S = 1 level, E = up to 2)`); return;
+      }
+    }
+    const stated = findBeltInText(row.yourcurrentrank);
+    if (stated != null && stated !== from) rep.notes.push(`${student.name}: form says ${BELT_LEVELS[stated].name}, member record says ${BELT_LEVELS[from].name}`);
+
+    const legacyFee = parseFloat(row.total_fee || row.totalfee || row.fee) || null;
+    const fee = cost.fee ?? legacyFee ?? getExamFee(dojoSettings, tested);
+    const paidCol = row.paid !== undefined ? row.paid : row.examfeepaid;
+    const paid = paidCol !== undefined ? parseExamPaid(paidCol) : !!legacyFee;   // total_fee = "fee collected"
+    participants[student.id] = {
+      ...(prev || {}), attended: true, examBeltIndex: tested, examFee: fee,
+      examFeePaid: paid || !!prev?.examFeePaid,
+      result: res ? res.letter : (prev?.result ?? null),
+      passed: res ? passed : (prev?.passed ?? null),
+    };
+    prev ? rep.updated++ : rep.added++;
+  });
+  return { participants, ...rep };
+}
+
+// "Name,Current Rank,Result Rank" — codes such as S8 → S7; no result yet = unchanged code
+function rankExamCSVText(ev, students) {
+  const esc = v => { const s = String(v ?? ""); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const rows = Object.entries(ev?.participants || {})
+    .filter(([, p]) => p.attended)
+    .map(([uid, p]) => {
+      const s = students.find(st => st.id === uid);
+      if (!s) return null;
+      const o = examOutcome(p, s, ev.date);
+      return [s.name.replace(/\s+/g, " ").trim(), o.currentCode, o.resultCode];
+    })
+    .filter(Boolean)
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  return ["Name,Current Rank,Result Rank", ...rows.map(r => r.map(esc).join(","))].join("\n");
+}
+function downloadRankExamCSV(ev, students, showToast) {
+  const csv = rankExamCSVText(ev, students);
+  if (csv.split("\n").length < 2) { showToast?.("No students in this exam to export", "error"); return; }
+  const slug = String(ev.name || "rank-exam").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = `${slug || "rank-exam"}-${ev.date || ""}.csv`; a.click();
+  URL.revokeObjectURL(url);
+}
+
 // ─── Geo helpers ──────────────────────────────────────────────────────────────
 function getDistance(lat1, lon1, lat2, lon2) {
   const R = 6371000;
@@ -349,16 +608,25 @@ function calcStats(userId, trainingDays, events, trainingResetDate) {
 }
 
 // ─── Rank Exam Processor ─────────────────────────────────────────────────────
-async function processRankExam(db, student, examBeltIndex, result, examDate, setStudents, showToast) {
+// opts.passed === false records a NOT-passing result (rank unchanged, extra hours added,
+// code = current rank level, e.g. S8/E8). opts.eventId makes the write idempotent: if the
+// student's rankHistory already holds an entry for that event, nothing is written again.
+async function processRankExam(db, student, examBeltIndex, result, examDate, setStudents, showToast, opts = {}) {
   const studentRef = doc(db, "users", student.id);
   // Atomic: re-reads the student doc at commit time so a double-submit or a
   // concurrent write from elsewhere can never clobber rankHistory or the
   // extraHoursRequired counter. arrayUnion/increment are atomic server-side ops.
-  const { promoted, newBeltIndex, levelsAdvanced, examEntry, mergedStudent } = await runTransaction(db, async (tx) => {
+  const { skipped, promoted, newBeltIndex, levelsAdvanced, mergedStudent } = await runTransaction(db, async (tx) => {
     const snap = await tx.get(studentRef);
     const current = snap.exists() ? { id: student.id, ...snap.data() } : student;
-    const { promoted, newBeltIndex, levelsAdvanced } = calcPromotion(current.beltIndex||0, examBeltIndex, result);
-    const code = getRankCode(examBeltIndex, result);
+    if (opts.eventId && (current.rankHistory || []).some(r => r.eventId === opts.eventId)) {
+      return { skipped: true, mergedStudent: current };            // already recorded for this event
+    }
+    const calc = calcPromotion(current.beltIndex||0, examBeltIndex, result);
+    const promoted = opts.passed === false ? false : calc.promoted;
+    const newBeltIndex = promoted ? calc.newBeltIndex : (current.beltIndex||0);
+    const levelsAdvanced = promoted ? calc.levelsAdvanced : 0;
+    const code = opts.passed === false ? getRankCode(current.beltIndex||0, result) : getRankCode(examBeltIndex, result);
     const examEntry = {
       date: examDate,
       code,
@@ -367,6 +635,7 @@ async function processRankExam(db, student, examBeltIndex, result, examDate, set
       beltTestedName: BELT_LEVELS[examBeltIndex]?.name || "",
       promoted,
       levelsAdvanced,
+      ...(opts.eventId ? { eventId: opts.eventId } : {}),
     };
 
     const updates = { rankHistory: arrayUnion(examEntry) };
@@ -384,9 +653,10 @@ async function processRankExam(db, student, examBeltIndex, result, examDate, set
     }
 
     tx.update(studentRef, updates);
-    return { promoted, newBeltIndex, levelsAdvanced, examEntry, mergedStudent };
+    return { promoted, newBeltIndex, levelsAdvanced, mergedStudent };
   });
 
+  if (skipped) return mergedStudent;                                // nothing was written
   if (showToast) {
     showToast(promoted
       ? `🎉 ${student.name} promoted to ${BELT_LEVELS[newBeltIndex]?.name}!`
@@ -701,6 +971,7 @@ function KarateAppInner() {
   const [students, setStudents] = useState([]);
   const [dojoSettings, setDojoSettings] = useState(null);
   const [dataLoaded, setDataLoaded] = useState(false);
+  const [contactAsked, setContactAsked] = useState(false);   // "add your phone / birth date" shown once per login
 
   const showToast = (msg, type="success") => { setToast({msg,type}); setTimeout(()=>setToast(null),3500); };
 
@@ -715,7 +986,8 @@ function KarateAppInner() {
       setTrainingDays(tdSnap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>b.date?.localeCompare(a.date)));
       setEvents(evSnap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>b.date?.localeCompare(a.date)));
       // Keep all non-system users so instructors/managers appear in dropdowns
-      setStudents(usSnap.docs.map(d=>({id:d.id,...d.data()})).filter(u=>u.role==="student"||u.role==="instructor"||u.role==="manager"));
+      const users = usSnap.docs.map(d=>({id:d.id,...d.data()})).filter(u=>u.role==="student"||u.role==="instructor"||u.role==="manager");
+      setStudents(await mergePrivate(db, users, auth.currentUser?.uid));
       if (settSnap.exists()) setDojoSettings(settSnap.data());
       else setDojoSettings({});
       setDataLoaded(true);
@@ -726,8 +998,8 @@ function KarateAppInner() {
     const unsub = onAuthStateChanged(auth, async user => {
       if (user) {
         setAuthUser(user);
-        const snap = await getDoc(doc(db,"users",user.uid));
-        if (snap.exists()) { setProfile({id:user.uid,...snap.data()}); await loadData(); }
+        const me = await fetchProfile(db, user.uid);
+        if (me) { setProfile(me); await loadData(); }
         else { await signOut(auth); }
       } else { setAuthUser(null); setProfile(null); setDataLoaded(false); }
       setLoading(false);
@@ -736,7 +1008,7 @@ function KarateAppInner() {
   }, [loadData]);
 
   if (loading) return <div style={{minHeight:"100vh",background:"#0a0a1a",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center"}}><div style={{fontSize:60,marginBottom:20}}>⛩️</div><Spinner /></div>;
-  if (!authUser || !profile) return <LoginScreen auth={auth} onLogin={async uid=>{ const s=await getDoc(doc(db,"users",uid)); if(s.exists()){setProfile({id:uid,...s.data()});await loadData();} }} showToast={showToast} toast={toast} />;
+  if (!authUser || !profile) return <LoginScreen auth={auth} onLogin={async uid=>{ const me=await fetchProfile(db,uid); if(me){setProfile(me);await loadData();} }} showToast={showToast} toast={toast} />;
 
   const isInstructor = profile.role === "instructor";
   const isManager    = profile.role === "manager";
@@ -748,10 +1020,12 @@ function KarateAppInner() {
       ? [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"members",label:"Members",icon:"👥"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}]
       : [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}];
 
+  const needsContact = dataLoaded && !contactAsked && (!String(profile.phone||"").trim() || !String(profile.dob||"").trim());
   const shared = { profile, trainingDays, setTrainingDays, events, setEvents, students, setStudents, showToast, db, auth, secondaryAuth, isInstructor, isManager, isStaff, loadData, dojoSettings, setDojoSettings };
 
   return (
     <div style={{minHeight:"100vh",background:"linear-gradient(160deg,#0a0a1a 0%,#12122a 50%,#0d0d20 100%)",color:"#fff",fontFamily:"'Segoe UI',system-ui,sans-serif",display:"flex",flexDirection:"column",maxWidth:480,margin:"0 auto"}}>
+      {needsContact && <ContactPrompt profile={profile} db={db} setProfile={setProfile} setStudents={setStudents} showToast={showToast} onClose={()=>setContactAsked(true)} />}
       <div style={{background:"rgba(0,0,0,0.4)",borderBottom:"1px solid rgba(200,160,74,0.3)",padding:"14px 20px",display:"flex",justifyContent:"space-between",alignItems:"center",position:"sticky",top:0,zIndex:100,backdropFilter:"blur(10px)"}}>
         <div>
           <div style={{fontSize:10,color:"#C8A04A",letterSpacing:"0.15em",textTransform:"uppercase"}}>{DOJO_NAME}</div>
@@ -760,7 +1034,7 @@ function KarateAppInner() {
         </div>
         <div style={{display:"flex",alignItems:"center",gap:8}}>
           <BeltBadge beltIndex={profile.beltIndex||0} />
-          <button onClick={()=>{ signOut(auth); setView("dashboard"); }} style={{background:"rgba(255,255,255,0.08)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:"#ddd",padding:"5px 10px",cursor:"pointer",fontSize:11}}>Logout</button>
+          <button onClick={()=>{ signOut(auth); setView("dashboard"); setContactAsked(false); }} style={{background:"rgba(255,255,255,0.08)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:"#ddd",padding:"5px 10px",cursor:"pointer",fontSize:11}}>Logout</button>
         </div>
       </div>
 
@@ -1285,7 +1559,7 @@ function TrainingDaysView({ trainingDays, setTrainingDays, students, profile, is
 }
 
 // ─── Events ───────────────────────────────────────────────────────────────────
-function EventsView({ events, setEvents, students, setStudents, profile, isInstructor, showToast, db }) {
+function EventsView({ events, setEvents, students, setStudents, profile, isInstructor, showToast, db, dojoSettings }) {
   const [subview,   setSubview]   = useState("list"); // list | add
   const [editingEv, setEditingEv] = useState(null);
   const [sortBy,    setSortBy]    = useState("first"); // first | last
@@ -1374,8 +1648,12 @@ Traditional Karatedo Academy at UMN`);
                   <span style={{fontWeight:800,fontSize:15}}>{ev.name}</span>
                   {hasDetail && <span style={{color:"#ccc",fontSize:14,display:"inline-block",transition:"transform 0.2s",transform:open?"rotate(0deg)":"rotate(-90deg)"}}>⌄</span>}
                 </div>
-                <div style={{fontSize:12,color:"#ccc"}}>{ev.date} · {ev.hours}h{ev.isCompetition?" 🏆 Competition":""}</div>
-                <div style={{fontSize:12,color:"#4ade80",marginTop:2}}>{ev.hours} attendance pts{ev.isCompetition?" + placement bonus":""}</div>
+                {ev.type==="rankExam" ? (
+                  <div style={{fontSize:12,color:"#ccc"}}>{ev.date} · 🥋 Rank Examination</div>
+                ) : (<>
+                  <div style={{fontSize:12,color:"#ccc"}}>{ev.date} · {ev.hours}h{ev.isCompetition?" 🏆 Competition":""}</div>
+                  <div style={{fontSize:12,color:"#4ade80",marginTop:2}}>{ev.hours} attendance pts{ev.isCompetition?" + placement bonus":""}</div>
+                </>)}
                 {/* Students/managers: show the result even when the card is collapsed.
                     Hidden when open (the detail panel says the same) and for events not attended. */}
                 {!isInstructor && !open && myStatus?.attended && (
@@ -1390,6 +1668,9 @@ Traditional Karatedo Academy at UMN`);
                   <div style={{display:"flex",gap:4,marginTop:6,justifyContent:"flex-end"}}>
                     {isFuture && (
                       <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>sendEventNotification(ev)}>📧 Notify</Btn>
+                    )}
+                    {ev.type==="rankExam" && count>0 && (
+                      <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>downloadRankExamCSV(ev, students, showToast)}>⬇ CSV</Btn>
                     )}
                     <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>{ setEditingEv(ev); setSubview("add"); }}>Edit</Btn>
                     <Btn variant="danger" style={{padding:"2px 8px",fontSize:10}} onClick={async()=>{ if(!window.confirm("Delete event?"))return; await deleteDoc(doc(db,"events",ev.id)); setEvents(prev=>prev.filter(e=>e.id!==ev.id)); showToast("Event deleted"); }}>Del</Btn>
@@ -1420,6 +1701,19 @@ Traditional Karatedo Academy at UMN`);
                 ).map(([uid,p])=>{
                   const s = students.find(st=>st.id===uid);
                   if (!s) return null;
+                  if (ev.type==="rankExam") {
+                    const o = examOutcome(p, s, ev.date);
+                    return (
+                      <div key={uid} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"4px 0",fontSize:12}}>
+                        <span>{s.name}</span>
+                        <div style={{textAlign:"right"}}>
+                          <span style={{color:"#ccc",marginRight:8}}>{o.currentCode} →</span>
+                          <span style={{fontWeight:800,color:!o.hasResult?"#bbb":o.passed?"#4ade80":"#f87171",marginRight:8}}>{o.hasResult?o.resultCode:"pending"}</span>
+                          <span style={{color:p.examFeePaid?"#4ade80":"#fde047"}}>{p.examFeePaid?"✓ paid":"unpaid"}</span>
+                        </div>
+                      </div>
+                    );
+                  }
                   const pts = parseFloat(p.hoursAttended||ev.hours||0) + getParticipantPtBonus(p, ev.isCompetition);
                   return (
                     <div key={uid} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"4px 0",fontSize:12}}>
@@ -1449,6 +1743,7 @@ Traditional Karatedo Academy at UMN`);
       setStudents={setStudents}
       db={db}
       showToast={showToast}
+      dojoSettings={dojoSettings}
       onSave={ev => {
         if (editingEv) { setEvents(prev=>prev.map(e=>e.id===ev.id?ev:e)); }
         else { setEvents(prev=>[ev,...prev]); }
@@ -1459,8 +1754,118 @@ Traditional Karatedo Academy at UMN`);
   );
 }
 
-function AddEventView({ existingEvent, students, setStudents, db, showToast, onSave, onCancel }) {
+// ─── Rank exam results roster ─────────────────────────────────────────────────
+// One row per student: tick the fee as paid, set the level tested, tap the result code.
+// Pass = S7/E7 (rank becomes the level tested), not passing = S8/E8 (rank unchanged).
+function RankExamRoster({ participants, setParticipants, students, examDate, dojoSettings, onRemove, onExport }) {
+  const [sortBy, setSortBy] = useState("first");
+  const rows = Object.entries(participants).filter(([,p])=>p.attended).map(([uid,p])=>{
+    const s = students.find(st=>st.id===uid);
+    return { uid, p, s, o: examOutcome(p, s, examDate) };
+  });
+  const part = n => { const w=(n||"").trim().split(/\s+/); return sortBy==="last" ? (w[w.length-1]||"") : (w[0]||""); };
+  rows.sort((a,b)=>part(a.s?.name).localeCompare(part(b.s?.name)) || (a.s?.name||"").localeCompare(b.s?.name||""));
+
+  const upd = (uid, patch) => setParticipants(prev => ({ ...prev, [uid]: { ...prev[uid], ...patch } }));
+  const feeOf = p => p.examFee != null ? Number(p.examFee) : getExamFee(dojoSettings, p.examBeltIndex);
+  const nPaid = rows.filter(r=>r.p.examFeePaid).length;
+  const nDone = rows.filter(r=>r.p.result).length;
+  const due = rows.reduce((t,r)=>t+(feeOf(r.p)||0),0);
+  const collected = rows.reduce((t,r)=>t+(r.p.examFeePaid?(feeOf(r.p)||0):0),0);
+  const markAllPaid = () => setParticipants(prev => Object.fromEntries(Object.entries(prev).map(([uid,p])=>[uid, p.attended?{...p,examFeePaid:true}:p])));
+
+  const pick = (uid, p, letter, pass) => {
+    const same = p.result===letter && (p.passed===false) === !pass;
+    upd(uid, same ? { result:null, passed:null } : { result:letter, passed:pass });
+  };
+  const chip = (on, ok, tone, label, onClick) => (
+    <button key={label} disabled={!ok} onClick={onClick}
+      style={{background:on?(tone==="pass"?"rgba(74,222,128,0.25)":"rgba(248,113,113,0.25)"):"rgba(255,255,255,0.05)",
+        border:on?`2px solid ${tone==="pass"?"#4ade80":"#f87171"}`:"1px solid rgba(255,255,255,0.15)",borderRadius:8,
+        color:on?"#fff":"#ddd",padding:"9px 0",fontSize:15,fontWeight:800,fontFamily:"inherit",
+        cursor:ok?"pointer":"not-allowed",opacity:ok?1:0.35}}>{label}</button>
+  );
+
+  return (
+    <Card style={{marginBottom:14}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:8,marginBottom:8}}>
+        <div>
+          <div style={{fontWeight:700,color:"#C8A04A"}}>🥋 Results ({rows.length} students)</div>
+          <div style={{fontSize:12,color:"#ddd",marginTop:2}}>
+            Results {nDone}/{rows.length} · Paid {nPaid}/{rows.length} · <span style={{color:"#4ade80"}}>${collected}</span> of ${due} collected
+          </div>
+        </div>
+        <Btn variant="ghost" onClick={onExport} style={{fontSize:11,padding:"6px 10px",flexShrink:0}}>⬇ Export CSV</Btn>
+      </div>
+      <div style={{display:"flex",gap:6,marginBottom:6}}>
+        {[["first","First name"],["last","Last name"]].map(([k,l])=>(
+          <button key={k} onClick={()=>setSortBy(k)} style={{flex:1,background:sortBy===k?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.05)",border:sortBy===k?"1px solid rgba(200,160,74,0.5)":"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:sortBy===k?"#C8A04A":"#ccc",padding:"5px",cursor:"pointer",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>{l}</button>
+        ))}
+        <button onClick={markAllPaid} disabled={nPaid===rows.length} style={{flex:1,background:"rgba(255,255,255,0.05)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:"#ccc",padding:"5px",cursor:nPaid===rows.length?"not-allowed":"pointer",opacity:nPaid===rows.length?0.5:1,fontSize:11,fontWeight:700,fontFamily:"inherit"}}>✓ All paid</button>
+      </div>
+
+      {rows.map(({uid,p,s,o})=>{
+        const fee = feeOf(p);
+        const locked = !!p.processed;
+        const T = o.tested, F = o.fromIdx;
+        const canS = calcPromotion(F,T,"S").promoted, canE = calcPromotion(F,T,"E").promoted;
+        const sel = (letter,pass) => p.result===letter && (pass ? o.passed : !o.passed);
+        return (
+          <div key={uid} style={{padding:"12px 0",borderTop:"1px solid rgba(255,255,255,0.08)"}}>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8}}>
+              <div style={{minWidth:0}}>
+                <div style={{fontSize:14,fontWeight:700}}>{s?.name||uid}</div>
+                <div style={{fontSize:12,color:"#ccc"}}>{locked?"Was":"Now"} <strong style={{color:"#C8A04A"}}>{o.currentCode}</strong> · {BELT_LEVELS[F]?.name}</div>
+              </div>
+              <div style={{display:"flex",alignItems:"center",gap:10,flexShrink:0}}>
+                <label style={{display:"flex",alignItems:"center",gap:6,fontSize:13,fontWeight:700,color:p.examFeePaid?"#4ade80":"#ddd",cursor:"pointer"}}>
+                  <input type="checkbox" checked={!!p.examFeePaid} onChange={e=>upd(uid,{examFeePaid:e.target.checked})} aria-label={`Fee paid: ${s?.name||uid}`} style={{width:22,height:22,accentColor:"#4ade80"}} />
+                  {fee!=null?`$${fee}`:"Paid"}
+                </label>
+                {!locked && <button onClick={()=>onRemove(uid)} aria-label="Remove from exam" style={{background:"rgba(220,38,38,0.3)",border:"none",borderRadius:6,color:"#fca5a5",padding:"3px 9px",cursor:"pointer",fontSize:12}}>✕</button>}
+              </div>
+            </div>
+
+            <select value={T ?? ""} disabled={locked} aria-label="Level being tested"
+              onChange={e=>{ const i=Number(e.target.value); upd(uid,{examBeltIndex:i,result:null,passed:null,examFee:getExamFee(dojoSettings,i)}); }}
+              style={{width:"100%",background:"#1a1a2e",border:"1px solid rgba(255,255,255,0.15)",borderRadius:8,padding:"8px 10px",color:"#fff",fontSize:13,fontFamily:"inherit",margin:"8px 0",boxSizing:"border-box",opacity:locked?0.6:1}}>
+              {BELT_LEVELS.map((b,i)=> i>=1 && isKyuRank(i) ? <option key={i} value={i}>Testing {b.kyu} — {b.name}</option> : null)}
+            </select>
+
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,opacity:locked?0.75:1,pointerEvents:locked?"none":"auto"}}>
+              <div>
+                <div style={{fontSize:11,color:"#4ade80",fontWeight:700,marginBottom:4}}>Pass → {BELT_LEVELS[T]?.name}</div>
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:6}}>
+                  {chip(sel("S",true),canS,"pass",getRankCode(T,"S"),()=>pick(uid,p,"S",true))}
+                  {chip(sel("E",true),canE,"pass",getRankCode(T,"E"),()=>pick(uid,p,"E",true))}
+                </div>
+              </div>
+              <div>
+                <div style={{fontSize:11,color:"#f87171",fontWeight:700,marginBottom:4}}>Not passing</div>
+                <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:6}}>
+                  {chip(sel("S",false),true,"fail",getRankCode(F,"S"),()=>pick(uid,p,"S",false))}
+                  {chip(sel("E",false),true,"fail",getRankCode(F,"E"),()=>pick(uid,p,"E",false))}
+                </div>
+              </div>
+            </div>
+            <div style={{fontSize:12,marginTop:6,color:!p.result?"#bbb":o.passed?"#4ade80":"#f87171"}}>
+              {!p.result ? "No result yet" : o.passed
+                ? `${locked?"✅ Applied":"Will promote"}: ${o.resultCode} → ${BELT_LEVELS[T]?.name}${T-F>1?" (+2 levels)":""}`
+                : `${locked?"Recorded":"Will record"}: ${o.resultCode} — stays ${BELT_LEVELS[F]?.name}, +${BELT_LEVELS[T]?.hoursRequired||0}h before next test`}
+              {locked && " 🔒"}
+            </div>
+          </div>
+        );
+      })}
+    </Card>
+  );
+}
+
+function AddEventView({ existingEvent, students, setStudents, db, showToast, onSave, onCancel, dojoSettings }) {
   const isEdit = !!existingEvent;
+  // One id for the whole editing session, so a retried save can never create or re-process a second copy
+  const [evId] = useState(() => existingEvent?.id || `ev_${Date.now()}`);
+  const [examReport, setExamReport] = useState(null);
   const [step, setStep] = useState(1); // 1=event details, 2=participants
   const [form, setForm] = useState({
     name: existingEvent?.name || "",
@@ -1469,7 +1874,13 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
     isCompetition: existingEvent?.isCompetition || false,
     type: existingEvent?.type || "regular", // regular | rankExam
   });
-  const [participants, setParticipants] = useState(existingEvent?.participants || {});
+  // Rank exams saved before v2.11 were promoted when saved, so their results count as processed.
+  const [participants, setParticipants] = useState(() => {
+    const src = existingEvent?.participants || {};
+    if (existingEvent?.type !== "rankExam") return src;
+    return Object.fromEntries(Object.entries(src).map(([uid, p]) =>
+      [uid, p?.attended && p.examBeltIndex != null && p.processed === undefined && p.result ? { ...p, processed: true } : p]));
+  });
   const [addMode, setAddMode] = useState("individual"); // individual | csv
   const [indivId, setIndivId] = useState("");
   const [indivPlacements, setIndivPlacements] = useState([]); // [{placement,category}]
@@ -1490,12 +1901,11 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
   const addIndividual = () => {
     if (!indivId) { showToast("Select a student","error"); return; }
     if (form.type==="rankExam") {
-      if (newPlacement==="") { showToast("Select belt level being tested","error"); return; }
-      if (!newCategory) { showToast("Select S or E result","error"); return; }
-      setParticipants(prev => ({
-        ...prev,
-        [indivId]: { attended: true, examBeltIndex: Number(newPlacement), result: newCategory }
-      }));
+      // Results are entered afterwards on the roster; start with the next belt up and the scheduled fee
+      const s = students.find(st=>st.id===indivId);
+      const rec = newExamParticipant(s);
+      if (!rec) { showToast("Rank exams with S/E codes are for Kyu ranks only","error"); return; }
+      setParticipants(prev => ({ ...prev, [indivId]: rec }));
     } else {
       // Store placements array; also keep first placement flat for backward compat
       const pls = indivPlacements.length ? indivPlacements : [];
@@ -1512,6 +1922,20 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
     }
     setIndivId(""); setIndivPlacements([]); setNewPlacement(""); setNewCategory("");
     showToast("Student added to event");
+  };
+
+  // New rank-exam participant: tests the next belt up, fee from the schedule, no result yet
+  const newExamParticipant = s => {
+    if (!s || !isKyuRank(s.beltIndex||0) || (s.beltIndex||0) >= 8) return null;
+    const tested = (s.beltIndex||0) + 1;
+    return { attended: true, examBeltIndex: tested, result: null, passed: null, examFee: getExamFee(dojoSettings, tested), examFeePaid: false };
+  };
+  const addAllExamStudents = () => {
+    const todo = students.filter(s => s.isActive!==false && !participants[s.id]?.attended && newExamParticipant(s));
+    if (!todo.length) { showToast("No more active Kyu students to add","error"); return; }
+    if (!window.confirm(`Add ${todo.length} active Kyu student${todo.length!==1?"s":""} to this exam? You can remove anyone afterwards.`)) return;
+    setParticipants(prev => { const n={...prev}; todo.forEach(s=>{ n[s.id]=newExamParticipant(s); }); return n; });
+    showToast(`Added ${todo.length} students`);
   };
 
   const removeParticipant = uid => {
@@ -1540,47 +1964,14 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
       return;
     }
 
-    // ── Rank exam — columns: student, current_rank, result, total_fee (logic unchanged)
-    let added=0, notFound=[], errors=[];
-    const newP = {...participants};
-
-    rows.forEach(row => {
-      // Identify the student by email, or by name as "Last, First" / "First Last"
-      // (column header "student", "name" or "email"). Never guesses between two people.
-      const emailVal = (row.email||row.student||"").toLowerCase().trim();
-      const nameVal  = (row.name ||row.student||"").trim();
-      let student = emailVal.includes("@") ? students.find(s => s.email?.toLowerCase()===emailVal) : null;
-      if (!student && nameVal) {
-        const hit = findMemberByCsvName(nameVal, students);
-        if (hit?.ambiguous) { errors.push(`${nameVal}: more than one member fits — skipped`); return; }
-        student = hit?.member;
-      }
-      if (!student) { notFound.push(row.student||row.email||row.name||"unknown"); return; }
-
-      if (form.type === "rankExam") {
-        // Rank exam CSV columns: student, current_rank, result, total_fee
-        const rankStr  = row.current_rank || row.currentrank || row.rank || "";
-        const result   = (row.result||"").toUpperCase().trim();
-        const feeAmt   = parseFloat(row.total_fee||row.totalfee||row.fee||0)||0;
-        const beltIdx  = parseBeltFromString(rankStr);
-
-        if (!beltIdx && beltIdx !== 0) { errors.push(`${student.name}: could not parse rank "${rankStr}"`); return; }
-        if (result !== "S" && result !== "E") { errors.push(`${student.name}: result must be S or E, got "${result}"`); return; }
-        if (!isKyuRank(beltIdx)) { errors.push(`${student.name}: rank exams only for Kyu ranks (White–Brown III)`); return; }
-
-        newP[student.id] = {
-          attended: true,
-          examBeltIndex: beltIdx,
-          result,
-          examFee: feeAmt || null,
-        };
-      }
-      added++;
-    });
-
-    setParticipants(newP);
-    const msg = `Added ${added}${notFound.length?`. Not found: ${notFound.slice(0,2).join(", ")}`:""} ${errors.length?`. Errors: ${errors.slice(0,2).join("; ")}`:""}`;
-    showToast(msg, added>0?"success":"error");
+    // ── Rank exam — Google-Forms response sheet or student, current_rank, result, total_fee
+    const r = importRankExamRows(rows, students, participants, dojoSettings);
+    setParticipants(r.participants);
+    setExamReport(r);
+    const total = r.added + r.updated;
+    showToast(total
+      ? `✅ ${total} student${total!==1?"s":""} imported — enter results on the roster below`
+      : "No students imported — see the list below", total ? "success" : "error");
     setCsvText("");
   };
 
@@ -1589,23 +1980,42 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
     if (form.type==="regular"&&!form.hours) { showToast("Hours required for regular events","error"); return; }
     setBusy(true);
     try {
-      const id = existingEvent?.id || `ev_${Date.now()}`;
-      const evData = { name:form.name.trim(), date:form.date, type:form.type, hours:parseFloat(form.hours)||0, isCompetition:form.isCompetition, participants, updatedAt:serverTimestamp() };
-      if (!existingEvent) evData.createdAt = serverTimestamp();
-      await setDoc(doc(db,"events",id), evData, {merge:true});
-      // Process rank exam promotions
+      let toSave = participants;
+      let done = 0; const failed = [];
+      // Rank exam: promote each student once. Rows already marked processed are skipped, and the
+      // eventId check inside processRankExam makes a repeat write impossible even if a save is retried.
       if (form.type==="rankExam" && setStudents) {
+        const next = { ...participants };
         for (const [uid, p] of Object.entries(participants)) {
-          if (!p.attended) continue;
+          if (!p.attended || p.processed || !p.result || p.examBeltIndex == null) continue;
           const student = students.find(s=>s.id===uid);
           if (!student) continue;
-          await processRankExam(db, student, p.examBeltIndex, p.result, form.date, setStudents, ()=>{});
+          try {
+            await processRankExam(db, student, Number(p.examBeltIndex), p.result, form.date, setStudents, null,
+              { passed: p.passed === false ? false : undefined, eventId: evId });
+            next[uid] = { ...p, processed: true, fromBeltIndex: student.beltIndex||0 };
+            done++;
+          } catch(e) { failed.push(student.name); }
         }
-        showToast(`🥋 Rank exam saved! ${Object.keys(participants).length} results processed.`);
+        // Always store an explicit flag: a missing one is how pre-v2.11 exams are recognised
+        for (const [uid, p] of Object.entries(next)) if (p.attended && p.examBeltIndex != null) next[uid] = { ...p, processed: !!p.processed };
+        toSave = next;
+        setParticipants(next);
+      }
+      // Firestore rejects undefined values; JSON round-trip drops them
+      const clean = JSON.parse(JSON.stringify(toSave));
+      const evData = { name:form.name.trim(), date:form.date, type:form.type, hours:parseFloat(form.hours)||0, isCompetition:form.isCompetition, participants:clean, updatedAt:serverTimestamp() };
+      if (!existingEvent) evData.createdAt = serverTimestamp();
+      await setDoc(doc(db,"events",evId), evData, {merge:true});
+      if (form.type==="rankExam") {
+        const pending = Object.values(clean).filter(p=>p.attended && !p.result).length;
+        showToast(failed.length
+          ? `⚠️ Saved, but ${failed.length} result${failed.length!==1?"s":""} could not be applied (${failed.slice(0,2).join(", ")}). Save again to retry.`
+          : `🥋 Rank exam saved — ${done} new result${done!==1?"s":""} applied${pending?`, ${pending} still pending`:""}.`, failed.length?"error":"success");
       } else {
         showToast(isEdit?"Event updated!":"Event saved!");
       }
-      onSave({id,...evData});
+      onSave({id:evId,...evData});
     } catch(e) { showToast("Error: "+e.message,"error"); }
     setBusy(false);
   };
@@ -1620,7 +2030,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
       {/* Step indicators */}
       <div style={{display:"flex",gap:8,marginBottom:20}}>
         {[["1","Event Details"],["2","Participants"]].map(([n,l])=>(
-          <div key={n} onClick={()=>{ if(n==="2"&&(!form.name||!form.hours))return; setStep(parseInt(n)); }} style={{flex:1,background:step===parseInt(n)?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.05)",border:step===parseInt(n)?"1px solid rgba(200,160,74,0.5)":"1px solid rgba(255,255,255,0.1)",borderRadius:10,padding:"8px 12px",cursor:"pointer",textAlign:"center"}}>
+          <div key={n} onClick={()=>{ if(n==="2"&&(!form.name||(form.type==="regular"&&!form.hours)))return; setStep(parseInt(n)); }} style={{flex:1,background:step===parseInt(n)?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.05)",border:step===parseInt(n)?"1px solid rgba(200,160,74,0.5)":"1px solid rgba(255,255,255,0.1)",borderRadius:10,padding:"8px 12px",cursor:"pointer",textAlign:"center"}}>
             <div style={{fontSize:12,fontWeight:700,color:step===parseInt(n)?"#C8A04A":"#555"}}>Step {n}</div>
             <div style={{fontSize:11,color:step===parseInt(n)?"#ddd":"#444"}}>{l}</div>
           </div>
@@ -1665,7 +2075,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
 
           {form.type==="rankExam" && (
             <InfoBox type="info">
-              In the next step, add each student with their exam result (S or E) and the belt level they tested for. Promotions will be applied automatically.
+              In the next step, add the students (one by one, all at once, or import the sign-up CSV), tick who has paid, and tap each student's result. Promotions are applied when you save, once per student — you can save part-way and finish later.
             </InfoBox>
           )}
 
@@ -1678,7 +2088,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
           {/* Summary bar */}
           <Card style={{marginBottom:14,background:"linear-gradient(135deg,rgba(200,160,74,0.1),rgba(200,160,74,0.05))",border:"1px solid rgba(200,160,74,0.25)"}}>
             <div style={{fontWeight:700}}>{form.name}</div>
-            <div style={{fontSize:12,color:"#ccc"}}>{form.date} · {form.hours}h · {participantList.length} participants{form.isCompetition?" · Competition":""}</div>
+            <div style={{fontSize:12,color:"#ccc"}}>{form.date}{form.type==="rankExam"?" · Rank Examination":` · ${form.hours}h`} · {participantList.length} participants{form.isCompetition?" · Competition":""}</div>
           </Card>
 
           {/* Add mode toggle */}
@@ -1694,37 +2104,17 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
               {/* Sorted by first name */}
               <FSelect label="Select Student" value={indivId} onChange={e=>{ setIndivId(e.target.value); setIndivPlacements([]); setNewPlacement(""); setNewCategory(""); }}>
                 <option value="">-- Choose student --</option>
-                {students.filter(s=>!participants[s.id]?.attended && s.isActive!==false)
+                {students.filter(s=>!participants[s.id]?.attended && s.isActive!==false && (form.type!=="rankExam" || newExamParticipant(s)))
                   .sort((a,b)=>(a.name.split(' ')[0]||'').localeCompare(b.name.split(' ')[0]||''))
                   .map(s=><option key={s.id} value={s.id}>{s.name} — {BELT_LEVELS[s.beltIndex||0]?.name}</option>)}
               </FSelect>
 
-              {form.type==="rankExam" && indivId && (<>
-                <FSelect label="Belt Level Being Tested" value={newPlacement} onChange={e=>setNewPlacement(e.target.value)}>
-                  <option value="">-- Select belt level tested --</option>
-                  {BELT_LEVELS.map((_,i)=> isKyuRank(i) ? <option key={i} value={i}>{beltDropdownLabel(i)}</option> : null)}
-                </FSelect>
-                {newPlacement !== "" && (
-                  <div style={{marginBottom:14}}>
-                    <label style={{display:"block",fontSize:12,color:"#C8A04A",marginBottom:6,fontWeight:600,letterSpacing:"0.08em",textTransform:"uppercase"}}>Result</label>
-                    <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
-                      {[["S","S — Satisfactory"],["E","E — Exceeding"]].map(([val,label])=>(
-                        <div key={val} onClick={()=>setNewCategory(val)} style={{background:newCategory===val?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.04)",border:newCategory===val?"2px solid #C8A04A":"1px solid rgba(255,255,255,0.1)",borderRadius:8,padding:"8px",cursor:"pointer",textAlign:"center",fontSize:13,fontWeight:700,color:newCategory===val?"#C8A04A":"#ccc"}}>{label}</div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                {newPlacement !== "" && newCategory && (() => {
-                  const student = students.find(s=>s.id===indivId);
-                  const { promoted, levelsAdvanced } = calcPromotion(student?.beltIndex||0, Number(newPlacement), newCategory);
-                  return (
-                    <div style={{background:promoted?"rgba(74,222,128,0.1)":"rgba(248,113,113,0.1)",border:`1px solid ${promoted?"rgba(74,222,128,0.3)":"rgba(248,113,113,0.3)"}`,borderRadius:8,padding:"8px 12px",marginBottom:10,fontSize:12}}>
-                      <strong style={{color:promoted?"#4ade80":"#f87171"}}>{getRankCode(Number(newPlacement),newCategory)}</strong>
-                      <span style={{color:"#ddd",marginLeft:8}}>{promoted?`✅ Will promote${levelsAdvanced>1?" (+2 levels)":""}` : "❌ No promotion"}</span>
-                    </div>
-                  );
-                })()}
-              </>)}
+              {form.type==="rankExam" && (
+                <div style={{display:"flex",gap:8,alignItems:"center",marginBottom:12}}>
+                  <div style={{flex:1,fontSize:11,color:"#ccc"}}>Added students start at the next belt up. Set the level and tap the result on the roster below.</div>
+                  <Btn variant="ghost" onClick={addAllExamStudents} style={{fontSize:11,padding:"6px 10px"}}>+ All active Kyu</Btn>
+                </div>
+              )}
 
               {/* Multiple placements for competition events */}
               {form.type==="regular" && form.isCompetition && indivId && (<>
@@ -1748,7 +2138,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
                   <Btn variant="ghost" onClick={addPlacementToList} disabled={!newPlacement} style={{width:'100%',fontSize:12,padding:'6px'}}>+ Add This Placement</Btn>
                 </div>
               </>)}
-              <Btn onClick={addIndividual} disabled={!indivId} style={{width:"100%"}}>+ Add to Event</Btn>
+              <Btn onClick={addIndividual} disabled={!indivId} style={{width:"100%"}}>{form.type==="rankExam"?"+ Add to Exam":"+ Add to Event"}</Btn>
             </Card>
           )}
 
@@ -1757,12 +2147,12 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
             <Card style={{marginBottom:14}}>
               {form.type==="rankExam" ? (
                 <InfoBox type="info">
-                  <strong>Rank Exam CSV columns:</strong><br/>
-                  <code style={{fontSize:11}}>student, current_rank, result, total_fee</code><br/><br/>
-                  <strong>student:</strong> <code style={{fontSize:11}}>Last, First</code> (e.g. <code style={{fontSize:11}}>Hsu, Isaac</code>), <code style={{fontSize:11}}>First Last</code>, or email address<br/>
-                  <strong>current_rank:</strong> the <strong>belt level being tested</strong> (not the student's current belt) — belt name (<code style={{fontSize:11}}>Green Belt</code>), kyu label (<code style={{fontSize:11}}>6th Kyu</code>) or code (<code style={{fontSize:11}}>S6</code>). A bare number is a belt index: 0 = White … 8 = Brown III<br/>
-                  <strong>result:</strong> <code style={{fontSize:11}}>S</code> (Satisfactory) or <code style={{fontSize:11}}>E</code> (Exceeding)<br/>
-                  <strong>total_fee:</strong> exam fee collected (e.g. <code style={{fontSize:11}}>25</code>)
+                  <strong>Sign-up sheet (Google Forms responses → File → Download → CSV):</strong><br/>
+                  <code style={{fontSize:11}}>First Name, Last Name, Your Current Rank, Email, Cost, Paid</code><br/><br/>
+                  <strong>Cost:</strong> <code style={{fontSize:11}}>$20/Purple 4th kyu</code> — fee, then the level being tested. Blank = next belt up, fee from Settings<br/>
+                  <strong>Paid:</strong> an amount above 0 (or yes) ticks the paid box; 0 or blank = unpaid<br/>
+                  <strong>Student:</strong> matched by email, then by name. The member's own record decides their current rank.<br/><br/>
+                  <strong>Or the short layout:</strong> <code style={{fontSize:11}}>student, current_rank, result, total_fee</code> — <em>current_rank</em> here is the level being tested; <em>result</em> is <code style={{fontSize:11}}>S</code>, <code style={{fontSize:11}}>E</code> or a code like <code style={{fontSize:11}}>S7</code> (blank = enter later); <em>total_fee</em> counts as paid.
                 </InfoBox>
               ) : (
                 <InfoBox type="info">
@@ -1783,8 +2173,22 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
               {csvText && <div style={{background:"rgba(0,0,0,0.3)",borderRadius:8,padding:10,marginBottom:10,fontSize:11,color:"#ccc",maxHeight:100,overflowY:"auto",fontFamily:"monospace"}}>{csvText.slice(0,300)}</div>}
               <Btn onClick={handleCSV} disabled={!csvText} style={{width:"100%"}}>Import from CSV</Btn>
 
+              {/* Rank-exam import report */}
+              {form.type==="rankExam" && examReport && (
+                <div style={{marginTop:12}}>
+                  <InfoBox type={examReport.added+examReport.updated>0?"success":"error"}>
+                    ✅ {examReport.added} added · {examReport.updated} updated
+                  </InfoBox>
+                  {examReport.notFound.length>0 && <InfoBox type="warn"><strong>Not matched ({examReport.notFound.length}) — not in the member list:</strong><br/>{examReport.notFound.join(" · ")}</InfoBox>}
+                  {examReport.ambiguous.length>0 && <InfoBox type="error"><strong>Skipped — more than one member fits ({examReport.ambiguous.length}):</strong><br/>{examReport.ambiguous.join(" · ")}</InfoBox>}
+                  {examReport.errors.length>0 && <InfoBox type="error"><strong>Skipped ({examReport.errors.length}):</strong><br/>{examReport.errors.join(" · ")}</InfoBox>}
+                  {examReport.skippedProcessed.length>0 && <InfoBox type="info">Already processed, left unchanged: {examReport.skippedProcessed.join(", ")}</InfoBox>}
+                  {examReport.notes.length>0 && <InfoBox type="warn"><strong>Please check:</strong><br/>{examReport.notes.join(" · ")}</InfoBox>}
+                </div>
+              )}
+
               {/* Import results — stays on screen so unmatched names can be fixed */}
-              {csvReport && (
+              {form.type!=="rankExam" && csvReport && (
                 <div style={{marginTop:12}}>
                   <InfoBox type={csvReport.newCount+csvReport.updatedCount>0?"success":"error"}>
                     ✅ {csvReport.newCount} added · {csvReport.updatedCount} updated · {csvReport.placements} placement{csvReport.placements!==1?"s":""} imported
@@ -1812,30 +2216,20 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
             </Card>
           )}
 
+          {/* Rank exam: results roster */}
+          {form.type==="rankExam" && participantList.length > 0 && (
+            <RankExamRoster participants={participants} setParticipants={setParticipants} students={students}
+              examDate={form.date} dojoSettings={dojoSettings} onRemove={removeParticipant}
+              onExport={()=>downloadRankExamCSV({name:form.name,date:form.date,participants},students,showToast)} />
+          )}
+
           {/* Participant list */}
-          {participantList.length > 0 && (
+          {form.type!=="rankExam" && participantList.length > 0 && (
             <Card style={{marginBottom:14}}>
               <div style={{fontWeight:700,color:"#C8A04A",marginBottom:10}}>Participants ({participantList.length})</div>
               {participantList.map(([uid,p])=>{
                 const s=students.find(st=>st.id===uid);
                 const isEditing = editingUid===uid;
-
-                if (form.type==="rankExam") {
-                  const code = p.examBeltIndex!==undefined&&p.result ? getRankCode(Number(p.examBeltIndex),p.result) : "?";
-                  const { promoted } = p.examBeltIndex!==undefined&&p.result ? calcPromotion(s?.beltIndex||0,Number(p.examBeltIndex),p.result) : {promoted:false};
-                  return (
-                    <div key={uid} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"8px 0",borderBottom:"1px solid rgba(255,255,255,0.06)"}}>
-                      <div>
-                        <div style={{fontSize:13,fontWeight:600}}>{s?.name||uid}</div>
-                        <div style={{fontSize:12,color:"#ccc"}}>{BELT_LEVELS[s?.beltIndex||0]?.name} → testing {BELT_LEVELS[Number(p.examBeltIndex)]?.name}</div>
-                      </div>
-                      <div style={{display:"flex",alignItems:"center",gap:8}}>
-                        <span style={{fontSize:14,fontWeight:800,color:promoted?"#4ade80":"#f87171"}}>{code}</span>
-                        <button onClick={()=>removeParticipant(uid)} style={{background:"rgba(220,38,38,0.3)",border:"none",borderRadius:6,color:"#fca5a5",padding:"2px 8px",cursor:"pointer",fontSize:11}}>✕</button>
-                      </div>
-                    </div>
-                  );
-                }
 
                 // Regular event — supports multiple placements
                 const pls  = getParticipantPlacements(p);
@@ -1888,7 +2282,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
 
           <div style={{display:"flex",gap:10}}>
             <Btn variant="ghost" onClick={()=>setStep(1)} style={{flex:1}}>← Back</Btn>
-            <Btn onClick={handleSave} disabled={busy} style={{flex:2}}>{busy?"Saving…":`Save Event (${participantList.length} participants)`}</Btn>
+            <Btn onClick={handleSave} disabled={busy} style={{flex:2}}>{busy?"Saving…":form.type==="rankExam"?`Save Exam & Apply Results (${participantList.length} students)`:`Save Event (${participantList.length} participants)`}</Btn>
           </div>
         </div>
       )}
@@ -1960,7 +2354,7 @@ function StudentsView({ students, setStudents, trainingDays, events, showToast, 
         isActive: form.isActive !== false,
         createdAt:serverTimestamp(),
       };
-      await setDoc(doc(db,"users",uid),newProfile);
+      await saveMember(db, uid, newProfile, { create: true });
       await sendPasswordResetEmail(secondaryAuth, form.email.trim());
       await signOut(secondaryAuth); // sign out secondary, instructor session untouched
       setStudents(prev=>[...prev,{id:uid,...newProfile}]);
@@ -1988,7 +2382,7 @@ function StudentsView({ students, setStudents, trainingDays, events, showToast, 
         membershipFeeWaived: selected.membershipFeeWaived||false,
         isActive: selected.isActive !== false,
       };
-      await updateDoc(doc(db,"users",selected.id),updates);
+      await saveMember(db, selected.id, updates);
       setStudents(prev=>prev.map(s=>s.id===selected.id?{...s,...updates}:s));
       showToast("✅ Member updated!");
       setView("detail");
@@ -2072,7 +2466,7 @@ function StudentsView({ students, setStudents, trainingDays, events, showToast, 
 
         if (Object.keys(updates).length > 0) {
           try {
-            await updateDoc(doc(db,"users",existing.id), updates);
+            await saveMember(db, existing.id, updates);
             setStudents(prev=>prev.map(s=>s.id===existing.id?{...s,...updates}:s));
             updated++;
           } catch(e) { errors.push(`${email}: update failed — ${e.message}`); }
@@ -2104,7 +2498,7 @@ function StudentsView({ students, setStudents, trainingDays, events, showToast, 
             isActive: true, // new members always start Active
             createdAt: serverTimestamp(),
           };
-          await setDoc(doc(db,"users",uid), p);
+          await saveMember(db, uid, p, { create: true });
           await sendPasswordResetEmail(secondaryAuth, email);
           await signOut(secondaryAuth);
           setStudents(prev=>[...prev,{id:uid,...p}]);
@@ -2392,7 +2786,7 @@ function StudentsView({ students, setStudents, trainingDays, events, showToast, 
                   </div>
                 </div>
                 <div style={{fontSize:11,color:"#bbb",marginTop:2}}>
-                  {r.result==="S"?"Satisfactory":"Exceeding"} — tested for {r.beltTestedName}
+                  {r.result==="S"?"Satisfactory":"Excellent"} — tested for {r.beltTestedName}
                 </div>
               </div>
             ))
@@ -2573,7 +2967,7 @@ function RankExamEntry({ student, db, showToast, setStudents, onBack }) {
         <div style={{marginBottom:14}}>
           <label style={{display:"block",fontSize:12,color:"#C8A04A",marginBottom:8,fontWeight:600,letterSpacing:"0.08em",textTransform:"uppercase"}}>Result</label>
           <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
-            {[["S","S — Satisfactory","Meets requirements, advances"],["E","E — Exceeding","Exceeds requirements, advances"]].map(([val,label,desc])=>(
+            {[["S","S — Satisfactory","Meets requirements, advances"],["E","E — Excellent","Excellent, advances"]].map(([val,label,desc])=>(
               <div key={val} onClick={()=>setResult(val)} style={{background:result===val?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.04)",border:result===val?"2px solid #C8A04A":"1px solid rgba(255,255,255,0.1)",borderRadius:10,padding:"10px 12px",cursor:"pointer",textAlign:"center"}}>
                 <div style={{fontSize:22,fontWeight:900,color:result===val?"#C8A04A":"#666"}}>{val}</div>
                 <div style={{fontSize:12,fontWeight:700,color:result===val?"#fff":"#888"}}>{label}</div>
@@ -2591,7 +2985,7 @@ function RankExamEntry({ student, db, showToast, setStudents, onBack }) {
             <div style={{background:"rgba(74,222,128,0.1)",border:"1px solid rgba(74,222,128,0.3)",borderRadius:8,padding:"8px 12px",marginTop:8}}>
               <div style={{color:"#4ade80",fontWeight:700}}>✅ Will be promoted!</div>
               <div style={{fontSize:12,color:"#ddd",marginTop:2}}>
-                {levelsAdvanced===2?"Advancing 2 levels (E — Exceeding)":"Advancing 1 level"} → <strong style={{color:"#fff"}}>{BELT_LEVELS[examBeltIndex]?.name}</strong>
+                {levelsAdvanced===2?"Advancing 2 levels (E — Excellent)":"Advancing 1 level"} → <strong style={{color:"#fff"}}>{BELT_LEVELS[examBeltIndex]?.name}</strong>
               </div>
               <div style={{fontSize:11,color:"#ccc",marginTop:2}}>Training hours will reset from {examDate}</div>
             </div>
@@ -2652,7 +3046,7 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
           aakfFee: editForm.aakfFee||{paid:false,method:""},
         };
     try {
-      await updateDoc(doc(db,"users",editForm.id), updates);
+      await saveMember(db, editForm.id, updates);
       setStudents(prev=>prev.map(s=>s.id===editForm.id?{...s,...updates}:s));
       showToast("✅ Updated!");
       setSelected({...editForm,...updates});
@@ -2824,7 +3218,7 @@ function ManagerAddMember({ db, secondaryAuth, students, setStudents, showToast,
         isActive: form.isActive !== false,
         createdAt:serverTimestamp(),
       };
-      await setDoc(doc(db,"users",uid),p);
+      await saveMember(db, uid, p, { create: true });
       await sendPasswordResetEmail(secondaryAuth, form.email.trim());
       await signOut(secondaryAuth);
       setStudents(prev=>[...prev,{id:uid,...p}]);
@@ -3413,7 +3807,7 @@ function MyRecordView({ profile, trainingDays, events, dojoSettings, students })
                 </div>
               </div>
               <div style={{fontSize:11,color:"#bbb",marginTop:4}}>
-                {r.result==="S"?"Satisfactory — met requirements":"Exceeding — exceeded requirements"}
+                {r.result==="S"?"Satisfactory — met requirements":"Excellent — passed with distinction"}
                 {r.promoted && <span style={{color:"#4ade80",marginLeft:6}}>→ Advanced to {BELT_LEVELS[r.beltTested]?.name}</span>}
               </div>
             </div>
@@ -3431,16 +3825,20 @@ function FeeScheduleEditor({ dojoSettings, setDojoSettings, db, showToast, canEd
   const [editing, setEditing] = useState(false);
   const [fees,    setFees]    = useState(liveFees);
   const [aakf,    setAakf]    = useState(liveAakf);
+  const liveExam  = getExamFees(dojoSettings);
+  const [exam,    setExam]    = useState(liveExam);
   const [busy,    setBusy]    = useState(false);
 
-  const startEdit = () => { setFees(liveFees); setAakf(liveAakf); setEditing(true); };
+  const startEdit = () => { setFees(liveFees); setAakf(liveAakf); setExam(liveExam); setEditing(true); };
   const cancelEdit = () => setEditing(false);
 
   const saveFees = async () => {
     setBusy(true);
     try {
-      await setDoc(doc(db,"settings","dojo"), { feeSchedule: fees, aakfFees: aakf }, { merge: true });
-      setDojoSettings(s => ({ ...s, feeSchedule: fees, aakfFees: aakf }));
+      // Fees are plain numbers: strip anything else, blank → 0
+      const cleanExam = Object.fromEntries(Object.entries(exam).map(([k,v]) => [k, String(v ?? "").replace(/[^0-9.]/g, "") || "0"]));
+      await setDoc(doc(db,"settings","dojo"), { feeSchedule: fees, aakfFees: aakf, examFees: cleanExam }, { merge: true });
+      setDojoSettings(s => ({ ...s, feeSchedule: fees, aakfFees: aakf, examFees: cleanExam }));
       setEditing(false);
       showToast("✅ Fee schedule saved!");
     } catch(e) { showToast("Error: "+e.message,"error"); }
@@ -3492,6 +3890,21 @@ function FeeScheduleEditor({ dojoSettings, setDojoSettings, db, showToast, canEd
             }
           </div>
         ))}
+      </div>
+
+      {/* Rank exam fees, by the belt level being tested */}
+      <div style={{borderTop:"1px solid rgba(255,255,255,0.08)",paddingTop:10,marginTop:10}}>
+        <div style={{fontSize:11,color:"#C8A04A",fontWeight:700,marginBottom:6}}>Rank Exam Fee (by level tested)</div>
+        {BELT_LEVELS.map((b,i)=> i>=1 && isKyuRank(i) ? (
+          <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"3px 0"}}>
+            <span style={{fontSize:12,color:"#ddd"}}>{b.kyu} — {b.name}</span>
+            {editing
+              ? <input value={exam[i] ?? ""} onChange={e=>setExam(x=>({...x,[i]:e.target.value}))} inputMode="decimal" aria-label={`Exam fee ${b.kyu}`} style={{width:52,background:"rgba(255,255,255,0.1)",border:"1px solid rgba(200,160,74,0.4)",borderRadius:6,padding:"3px 6px",color:"#fff",fontSize:12,fontFamily:"inherit",outline:"none",textAlign:"right"}} />
+              : <span style={{color:"#4ade80",fontWeight:700,fontSize:12}}>${liveExam[i]}</span>
+            }
+          </div>
+        ) : null)}
+        <div style={{fontSize:11,color:"#bbb",marginTop:4}}>A fee typed on an imported sign-up sheet overrides this.</div>
       </div>
 
       {editing && (
@@ -3879,6 +4292,85 @@ function ActivityChecker({ students, setStudents, trainingDays, events, db, show
   );
 }
 
+// ─── Contact info (phone + date of birth) ─────────────────────────────────────
+// Used in Settings and in the prompt shown at login. Saved to the member's private record.
+function ContactForm({ profile, db, setProfile, setStudents, showToast, onDone, children }) {
+  const [phone, setPhone] = useState(profile.phone || "");
+  const [dob, setDob] = useState(profile.dob || "");
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    const err = validateContact({ phone, dob });
+    if (err) { showToast(err, "error"); return; }
+    const upd = {};
+    if (phone.trim()) upd.phone = phone.trim();
+    if (dob) upd.dob = dob;
+    if (!Object.keys(upd).length) { showToast("Enter your phone number or date of birth", "error"); return; }
+    setBusy(true);
+    try {
+      await saveMember(db, profile.id, upd);
+      setProfile(p => ({ ...p, ...upd }));
+      setStudents(prev => prev.map(s => s.id === profile.id ? { ...s, ...upd } : s));
+      showToast("✅ Contact info saved");
+      onDone && onDone();
+    } catch (e) { showToast("Error: " + e.message, "error"); }
+    setBusy(false);
+  };
+  return (<>
+    <FInput label="Phone Number" type="tel" value={phone} onChange={e=>setPhone(e.target.value)} placeholder="(612) 555-0100" />
+    <FInput label="Date of Birth" type="date" value={dob} max={getLocalToday()} onChange={e=>setDob(e.target.value)} />
+    <div style={{fontSize:11,color:"#bbb",marginBottom:12}}>🔒 Only the instructors and managers can see your phone number, date of birth and email.</div>
+    <div style={{display:"flex",gap:10}}>
+      <Btn onClick={save} disabled={busy} style={{flex:2}}>{busy ? "Saving…" : "Save"}</Btn>
+      {children}
+    </div>
+  </>);
+}
+
+// Shown once after login when the member's phone number or date of birth is empty
+function ContactPrompt({ profile, onClose, ...rest }) {
+  return (
+    <Modal title="Complete your profile" onClose={onClose}>
+      <div style={{fontSize:13,color:"#ddd",marginBottom:14}}>
+        Hi {String(profile.name || "").split(" ")[0] || "there"}! Please add the details below so the club has them on file.
+      </div>
+      <ContactForm profile={profile} onDone={onClose} {...rest}>
+        <Btn variant="ghost" onClick={onClose} style={{flex:1}}>Not now</Btn>
+      </ContactForm>
+    </Modal>
+  );
+}
+
+// Instructor tool: move phone / DOB / email out of the public member records (run once, safe to repeat)
+function PrivateDataMigration({ db, showToast }) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);
+  const run = async () => {
+    if (!window.confirm("Move every member's phone, date of birth and email to private storage?")) return;
+    setBusy(true);
+    try {
+      const r = await migratePrivateFields(db);
+      setResult(r);
+      showToast(r.failed.length ? `Moved ${r.moved}, ${r.failed.length} failed` : `✅ Moved ${r.moved} member${r.moved!==1?"s":""}`, r.failed.length ? "error" : "success");
+    } catch (e) { showToast("Error: " + e.message, "error"); }
+    setBusy(false);
+  };
+  return (
+    <Card style={{marginBottom:14}}>
+      <div style={{fontWeight:700,color:"#C8A04A",marginBottom:6}}>🔒 Private Member Data</div>
+      <div style={{fontSize:12,color:"#ddd",marginBottom:10}}>
+        Phone, date of birth and email are now stored where only instructors, managers and the member can read them. Run this once to move the existing records. It is safe to run again.
+      </div>
+      <Btn onClick={run} disabled={busy} style={{width:"100%"}}>{busy ? "Moving…" : "Move existing data to private storage"}</Btn>
+      {result && (
+        <div style={{marginTop:10,fontSize:12,color:"#ddd"}}>
+          {result.moved} moved · {result.already} already private
+          {result.failed.length > 0 && <div style={{color:"#fca5a5",marginTop:4}}>Failed: {result.failed.join(" · ")}</div>}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 // ─── Settings ─────────────────────────────────────────────────────────────────
 function SettingsView({ profile, setProfile, authUser, db, showToast, isInstructor, isManager, dojoSettings, setDojoSettings, students, setStudents, trainingDays, events }) {
   const [newEmail, setNewEmail] = useState(profile.email);
@@ -3903,7 +4395,7 @@ function SettingsView({ profile, setProfile, authUser, db, showToast, isInstruct
       // Update Firebase Auth email (this updates login credentials)
       await updateEmail(authUser, newEmail.trim());
       // Update Firestore profile to match
-      await updateDoc(doc(db,"users",profile.id), { email: newEmail.trim() });
+      await saveMember(db, profile.id, { email: newEmail.trim() });
       // Update local profile state
       setProfile(p=>({...p, email: newEmail.trim()}));
       showToast("✅ Email updated! Use your new email to log in next time.");
@@ -4036,7 +4528,15 @@ function SettingsView({ profile, setProfile, authUser, db, showToast, isInstruct
         <ActivityChecker students={students} setStudents={setStudents} trainingDays={trainingDays} events={events} db={db} showToast={showToast} />
       )}
 
+      {/* Private member data move — instructor only */}
+      {isInstructor && <PrivateDataMigration db={db} showToast={showToast} />}
+
       {/* Account settings */}
+      <Card style={{marginBottom:14}}>
+        <div style={{fontWeight:700,color:"#C8A04A",marginBottom:12}}>My Contact Info</div>
+        <ContactForm profile={profile} db={db} setProfile={setProfile} setStudents={setStudents} showToast={showToast} />
+      </Card>
+
       <Card style={{marginBottom:14}}>
         <div style={{fontWeight:700,color:"#C8A04A",marginBottom:12}}>Change Email</div>
         <FInput label="New Email" type="email" value={newEmail} onChange={e=>setNewEmail(e.target.value)} />
