@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.12.00";
+const APP_VERSION = "2.12.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -767,13 +767,13 @@ function Btn({ children, variant="primary", onClick, style, disabled }) {
   return <button onClick={onClick} disabled={disabled} style={{border:"none",borderRadius:10,padding:"10px 20px",fontFamily:"inherit",fontWeight:700,cursor:disabled?"not-allowed":"pointer",fontSize:14,opacity:disabled?0.5:1,...v[variant],...style}}>{children}</button>;
 }
 
-function Modal({ title, onClose, children }) {
+function Modal({ title, onClose, required, children }) {
   return (
-    <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.75)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:1000,padding:16}}>
+    <div style={{position:"fixed",inset:0,background:required?"#0a0a1a":"rgba(0,0,0,0.75)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:1000,padding:16}}>
       <div style={{background:"#12122a",border:"1px solid rgba(200,160,74,0.3)",borderRadius:20,padding:24,width:"100%",maxWidth:480,maxHeight:"85vh",overflowY:"auto"}}>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20}}>
           <h3 style={{margin:0,color:"#C8A04A",fontSize:18}}>{title}</h3>
-          <button onClick={onClose} style={{background:"none",border:"none",color:"#ccc",fontSize:22,cursor:"pointer"}}>✕</button>
+          {!required && <button onClick={onClose} style={{background:"none",border:"none",color:"#ccc",fontSize:22,cursor:"pointer"}}>✕</button>}
         </div>
         {children}
       </div>
@@ -971,7 +971,6 @@ function KarateAppInner() {
   const [students, setStudents] = useState([]);
   const [dojoSettings, setDojoSettings] = useState(null);
   const [dataLoaded, setDataLoaded] = useState(false);
-  const [contactAsked, setContactAsked] = useState(false);   // "add your phone / birth date" shown once per login
 
   const showToast = (msg, type="success") => { setToast({msg,type}); setTimeout(()=>setToast(null),3500); };
 
@@ -1020,12 +1019,12 @@ function KarateAppInner() {
       ? [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"members",label:"Members",icon:"👥"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}]
       : [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}];
 
-  const needsContact = dataLoaded && !contactAsked && (!String(profile.phone||"").trim() || !String(profile.dob||"").trim());
+  const needsContact = dataLoaded && (!String(profile.phone||"").trim() || !String(profile.dob||"").trim());
   const shared = { profile, trainingDays, setTrainingDays, events, setEvents, students, setStudents, showToast, db, auth, secondaryAuth, isInstructor, isManager, isStaff, loadData, dojoSettings, setDojoSettings };
 
   return (
     <div style={{minHeight:"100vh",background:"linear-gradient(160deg,#0a0a1a 0%,#12122a 50%,#0d0d20 100%)",color:"#fff",fontFamily:"'Segoe UI',system-ui,sans-serif",display:"flex",flexDirection:"column",maxWidth:480,margin:"0 auto"}}>
-      {needsContact && <ContactPrompt profile={profile} db={db} setProfile={setProfile} setStudents={setStudents} showToast={showToast} onClose={()=>setContactAsked(true)} />}
+      {needsContact && <ContactPrompt profile={profile} db={db} setProfile={setProfile} setStudents={setStudents} showToast={showToast} onLogout={()=>{ signOut(auth); setView("dashboard"); }} />}
       <div style={{background:"rgba(0,0,0,0.4)",borderBottom:"1px solid rgba(200,160,74,0.3)",padding:"14px 20px",display:"flex",justifyContent:"space-between",alignItems:"center",position:"sticky",top:0,zIndex:100,backdropFilter:"blur(10px)"}}>
         <div>
           <div style={{fontSize:10,color:"#C8A04A",letterSpacing:"0.15em",textTransform:"uppercase"}}>{DOJO_NAME}</div>
@@ -1034,7 +1033,7 @@ function KarateAppInner() {
         </div>
         <div style={{display:"flex",alignItems:"center",gap:8}}>
           <BeltBadge beltIndex={profile.beltIndex||0} />
-          <button onClick={()=>{ signOut(auth); setView("dashboard"); setContactAsked(false); }} style={{background:"rgba(255,255,255,0.08)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:"#ddd",padding:"5px 10px",cursor:"pointer",fontSize:11}}>Logout</button>
+          <button onClick={()=>{ signOut(auth); setView("dashboard"); }} style={{background:"rgba(255,255,255,0.08)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:"#ddd",padding:"5px 10px",cursor:"pointer",fontSize:11}}>Logout</button>
         </div>
       </div>
 
@@ -4294,11 +4293,12 @@ function ActivityChecker({ students, setStudents, trainingDays, events, db, show
 
 // ─── Contact info (phone + date of birth) ─────────────────────────────────────
 // Used in Settings and in the prompt shown at login. Saved to the member's private record.
-function ContactForm({ profile, db, setProfile, setStudents, showToast, onDone, children }) {
+function ContactForm({ profile, db, setProfile, setStudents, showToast, onDone, requireBoth, children }) {
   const [phone, setPhone] = useState(profile.phone || "");
   const [dob, setDob] = useState(profile.dob || "");
   const [busy, setBusy] = useState(false);
   const save = async () => {
+    if (requireBoth && (!phone.trim() || !dob)) { showToast("Phone number and date of birth are both required", "error"); return; }
     const err = validateContact({ phone, dob });
     if (err) { showToast(err, "error"); return; }
     const upd = {};
@@ -4326,15 +4326,15 @@ function ContactForm({ profile, db, setProfile, setStudents, showToast, onDone, 
   </>);
 }
 
-// Shown once after login when the member's phone number or date of birth is empty
-function ContactPrompt({ profile, onClose, ...rest }) {
+// Full-screen and cannot be dismissed: shown at every login until both phone number and date of birth are on file
+function ContactPrompt({ profile, onLogout, ...rest }) {
   return (
-    <Modal title="Complete your profile" onClose={onClose}>
+    <Modal title="Complete your profile" required>
       <div style={{fontSize:13,color:"#ddd",marginBottom:14}}>
-        Hi {String(profile.name || "").split(" ")[0] || "there"}! Please add the details below so the club has them on file.
+        Hi {String(profile.name || "").split(" ")[0] || "there"}! Both fields are required before you can continue.
       </div>
-      <ContactForm profile={profile} onDone={onClose} {...rest}>
-        <Btn variant="ghost" onClick={onClose} style={{flex:1}}>Not now</Btn>
+      <ContactForm profile={profile} requireBoth {...rest}>
+        <Btn variant="ghost" onClick={onLogout} style={{flex:1}}>Log out</Btn>
       </ContactForm>
     </Modal>
   );
