@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.12.01";
+const APP_VERSION = "2.13.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -408,10 +408,16 @@ function calcPromotion(currentBeltIndex, examBeltIndex, result) {
   // Student must be testing at a higher level (higher index = higher kyu rank number)
   const levelsAdvanced = examBeltIndex - currentBeltIndex;
   if (levelsAdvanced <= 0) return { promoted: false, newBeltIndex: currentBeltIndex, levelsAdvanced: 0 };
-  // E allows up to 2 levels, S allows exactly 1
-  if (result === "S" && levelsAdvanced > 1) return { promoted: false, newBeltIndex: currentBeltIndex, levelsAdvanced: 0 };
-  if (result === "E" && levelsAdvanced > 2) return { promoted: false, newBeltIndex: currentBeltIndex, levelsAdvanced: 0 };
+  // S and E may pass any number of levels — whatever level the student is allowed to test
   return { promoted: true, newBeltIndex: examBeltIndex, levelsAdvanced };
+}
+
+// A passing result is valid when it promotes, or when a member re-tests the rank they already hold
+// and earns E (an upgrade from S to E at the same level). S is never valid on a same-rank re-test.
+function canPassExam(from, tested, letter) {
+  if (!isKyuRank(tested)) return false;
+  if (calcPromotion(from, tested, letter).promoted) return true;
+  return tested === from && letter === "E";
 }
 
 // ─── Rank-exam results ────────────────────────────────────────────────────────
@@ -456,7 +462,7 @@ function examOutcome(p, student, examDate) {
   const fromIdx = resolveExamFromIdx(p, student, examDate);
   const tested = p?.examBeltIndex == null ? null : Number(p.examBeltIndex);
   const hasResult = !!p?.result && tested != null;
-  const passed = hasResult && p.passed !== false && calcPromotion(fromIdx, tested, p.result).promoted;
+  const passed = hasResult && p.passed !== false && canPassExam(fromIdx, tested, p.result);
   const resultIdx = passed ? tested : fromIdx;
   const currentCode = currentExamCode(student, fromIdx, examDate);
   return { fromIdx, tested, hasResult, passed, resultIdx, currentCode,
@@ -529,8 +535,8 @@ function importRankExamRows(rows, members, existing, dojoSettings) {
       if (i === tested) passed = true;
       else if (i === from) passed = false;
       else { rep.errors.push(`${student.name}: ${res.letter}${res.num} fits neither the current rank nor the level tested`); return; }
-      if (passed && !calcPromotion(from, tested, res.letter).promoted) {
-        rep.errors.push(`${student.name}: ${res.letter}${res.num} is not a valid pass from ${BELT_LEVELS[from].kyu} (S = 1 level, E = up to 2)`); return;
+      if (passed && !canPassExam(from, tested, res.letter)) {
+        rep.errors.push(`${student.name}: ${res.letter}${res.num} is not a valid pass from ${BELT_LEVELS[from].kyu} (S is not valid when re-testing the same rank)`); return;
       }
     }
     const stated = findBeltInText(row.yourcurrentrank);
@@ -623,6 +629,7 @@ async function processRankExam(db, student, examBeltIndex, result, examDate, set
       return { skipped: true, mergedStudent: current };            // already recorded for this event
     }
     const calc = calcPromotion(current.beltIndex||0, examBeltIndex, result);
+    const gradeUp = opts.passed !== false && !calc.promoted && examBeltIndex === (current.beltIndex||0) && result === "E";
     const promoted = opts.passed === false ? false : calc.promoted;
     const newBeltIndex = promoted ? calc.newBeltIndex : (current.beltIndex||0);
     const levelsAdvanced = promoted ? calc.levelsAdvanced : 0;
@@ -646,6 +653,8 @@ async function processRankExam(db, student, examBeltIndex, result, examDate, set
       updates.beltAchievedDate = examDate;
       updates.trainingResetDate = examDate; // training hours count from here
       mergedStudent = { ...current, beltIndex: newBeltIndex, beltAchievedDate: examDate, trainingResetDate: examDate, rankHistory: [...(current.rankHistory||[]), examEntry] };
+    } else if (gradeUp) {
+      mergedStudent = { ...current, rankHistory: [...(current.rankHistory||[]), examEntry] };   // S → E at the same rank: no belt change, no extra hours
     } else {
       const extraHours = BELT_LEVELS[examBeltIndex]?.hoursRequired || 0;
       updates.extraHoursRequired = increment(extraHours);
@@ -1763,7 +1772,7 @@ function RankExamRoster({ participants, setParticipants, students, examDate, doj
     return { uid, p, s, o: examOutcome(p, s, examDate) };
   });
   const part = n => { const w=(n||"").trim().split(/\s+/); return sortBy==="last" ? (w[w.length-1]||"") : (w[0]||""); };
-  rows.sort((a,b)=>part(a.s?.name).localeCompare(part(b.s?.name)) || (a.s?.name||"").localeCompare(b.s?.name||""));
+  rows.sort((a,b)=>(sortBy==="rank" ? (a.o.fromIdx-b.o.fromIdx) : 0) || part(a.s?.name).localeCompare(part(b.s?.name)) || (a.s?.name||"").localeCompare(b.s?.name||""));
 
   const upd = (uid, patch) => setParticipants(prev => ({ ...prev, [uid]: { ...prev[uid], ...patch } }));
   const feeOf = p => p.examFee != null ? Number(p.examFee) : getExamFee(dojoSettings, p.examBeltIndex);
@@ -1797,7 +1806,7 @@ function RankExamRoster({ participants, setParticipants, students, examDate, doj
         <Btn variant="ghost" onClick={onExport} style={{fontSize:11,padding:"6px 10px",flexShrink:0}}>⬇ Export CSV</Btn>
       </div>
       <div style={{display:"flex",gap:6,marginBottom:6}}>
-        {[["first","First name"],["last","Last name"]].map(([k,l])=>(
+        {[["first","First name"],["last","Last name"],["rank","Rank"]].map(([k,l])=>(
           <button key={k} onClick={()=>setSortBy(k)} style={{flex:1,background:sortBy===k?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.05)",border:sortBy===k?"1px solid rgba(200,160,74,0.5)":"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:sortBy===k?"#C8A04A":"#ccc",padding:"5px",cursor:"pointer",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>{l}</button>
         ))}
         <button onClick={markAllPaid} disabled={nPaid===rows.length} style={{flex:1,background:"rgba(255,255,255,0.05)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:"#ccc",padding:"5px",cursor:nPaid===rows.length?"not-allowed":"pointer",opacity:nPaid===rows.length?0.5:1,fontSize:11,fontWeight:700,fontFamily:"inherit"}}>✓ All paid</button>
@@ -1807,7 +1816,7 @@ function RankExamRoster({ participants, setParticipants, students, examDate, doj
         const fee = feeOf(p);
         const locked = !!p.processed;
         const T = o.tested, F = o.fromIdx;
-        const canS = calcPromotion(F,T,"S").promoted, canE = calcPromotion(F,T,"E").promoted;
+        const canS = canPassExam(F,T,"S"), canE = canPassExam(F,T,"E");
         const sel = (letter,pass) => p.result===letter && (pass ? o.passed : !o.passed);
         return (
           <div key={uid} style={{padding:"12px 0",borderTop:"1px solid rgba(255,255,255,0.08)"}}>
@@ -1849,7 +1858,7 @@ function RankExamRoster({ participants, setParticipants, students, examDate, doj
             </div>
             <div style={{fontSize:12,marginTop:6,color:!p.result?"#bbb":o.passed?"#4ade80":"#f87171"}}>
               {!p.result ? "No result yet" : o.passed
-                ? `${locked?"✅ Applied":"Will promote"}: ${o.resultCode} → ${BELT_LEVELS[T]?.name}${T-F>1?" (+2 levels)":""}`
+                ? (T===F ? `${locked?"✅ Applied":"Will record"}: ${o.resultCode} — stays ${BELT_LEVELS[T]?.name}, no extra hours` : `${locked?"✅ Applied":"Will promote"}: ${o.resultCode} → ${BELT_LEVELS[T]?.name}${T-F>1?` (+${T-F} levels)`:""}`)
                 : `${locked?"Recorded":"Will record"}: ${o.resultCode} — stays ${BELT_LEVELS[F]?.name}, +${BELT_LEVELS[T]?.hoursRequired||0}h before next test`}
               {locked && " 🔒"}
             </div>
@@ -2780,7 +2789,7 @@ function StudentsView({ students, setStudents, trainingDays, events, showToast, 
                   <div style={{textAlign:"right"}}>
                     <div style={{fontSize:12,color:"#ccc"}}>{r.date}</div>
                     <div style={{fontSize:11,fontWeight:700,color:r.promoted?"#4ade80":"#f87171"}}>
-                      {r.promoted?`✅ Promoted${r.levelsAdvanced>1?" (+2 levels)":""}`:"❌ Not promoted"}
+                      {r.promoted?`✅ Promoted${r.levelsAdvanced>1?` (+${r.levelsAdvanced} levels)`:""}`:"❌ Not promoted"}
                     </div>
                   </div>
                 </div>
@@ -2984,7 +2993,7 @@ function RankExamEntry({ student, db, showToast, setStudents, onBack }) {
             <div style={{background:"rgba(74,222,128,0.1)",border:"1px solid rgba(74,222,128,0.3)",borderRadius:8,padding:"8px 12px",marginTop:8}}>
               <div style={{color:"#4ade80",fontWeight:700}}>✅ Will be promoted!</div>
               <div style={{fontSize:12,color:"#ddd",marginTop:2}}>
-                {levelsAdvanced===2?"Advancing 2 levels (E — Excellent)":"Advancing 1 level"} → <strong style={{color:"#fff"}}>{BELT_LEVELS[examBeltIndex]?.name}</strong>
+                {levelsAdvanced>1?`Advancing ${levelsAdvanced} levels`:"Advancing 1 level"} → <strong style={{color:"#fff"}}>{BELT_LEVELS[examBeltIndex]?.name}</strong>
               </div>
               <div style={{fontSize:11,color:"#ccc",marginTop:2}}>Training hours will reset from {examDate}</div>
             </div>
@@ -3801,7 +3810,7 @@ function MyRecordView({ profile, trainingDays, events, dojoSettings, students })
                 <div style={{textAlign:"right"}}>
                   <div style={{fontSize:12,color:"#ccc"}}>{r.date}</div>
                   <div style={{fontSize:11,fontWeight:700,color:r.promoted?"#4ade80":"#f87171"}}>
-                    {r.promoted?`✅ Promoted${r.levelsAdvanced>1?" (+2 levels)":""}`:"❌ Not promoted"}
+                    {r.promoted?`✅ Promoted${r.levelsAdvanced>1?` (+${r.levelsAdvanced} levels)`:""}`:"❌ Not promoted"}
                   </div>
                 </div>
               </div>
