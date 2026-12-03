@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.13.01";
+const APP_VERSION = "2.13.02";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -2546,7 +2546,7 @@ function StudentsView({ students, setStudents, trainingDays, events, showToast, 
     return (
       <div>
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
-          <h2 style={{margin:0,fontSize:22,fontWeight:800}}>Members ({students.length})</h2>
+          <h2 style={{margin:0,fontSize:22,fontWeight:800}}>Members ({students.filter(s=>s.isActive!==false).length} active)</h2>
           <div style={{display:"flex",gap:8}}>
             <Btn variant="ghost" onClick={()=>setView("csv")} style={{fontSize:12,padding:"7px 12px"}}>📥 CSV</Btn>
             <Btn onClick={()=>setView("add")} style={{fontSize:12,padding:"7px 12px"}}>+ Add</Btn>
@@ -3181,7 +3181,7 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
   return (
     <div>
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
-        <h2 style={{margin:0,fontSize:22,fontWeight:800}}>Members ({students.length})</h2>
+        <h2 style={{margin:0,fontSize:22,fontWeight:800}}>Members ({students.filter(s=>s.isActive!==false).length} active)</h2>
         <Btn onClick={()=>setAddingNew(true)} style={{fontSize:12,padding:"7px 12px"}}>+ Add</Btn>
       </div>
       <div style={{display:"flex",gap:6,marginBottom:14}}>
