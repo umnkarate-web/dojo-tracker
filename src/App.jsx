@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.14.01";
+const APP_VERSION = "2.14.02";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1666,7 +1666,7 @@ Traditional Karatedo Academy at UMN`);
                   {hasDetail && <span style={{color:"#ccc",fontSize:14,display:"inline-block",transition:"transform 0.2s",transform:open?"rotate(0deg)":"rotate(-90deg)"}}>⌄</span>}
                 </div>
                 {ev.type==="rankExam" ? (
-                  <div style={{fontSize:12,color:"#ccc"}}>{ev.date} · 🥋 Rank Examination · <strong style={{color:"#C8A04A"}}>{examCountLabel(ev.participants)}</strong></div>
+                  <div style={{fontSize:12,color:"#ccc"}}>{ev.date} · 🥋 Rank Examination</div>
                 ) : (<>
                   <div style={{fontSize:12,color:"#ccc"}}>{ev.date} · {ev.hours}h{ev.isCompetition?" 🏆 Competition":""}</div>
                   <div style={{fontSize:12,color:"#4ade80",marginTop:2}}>{ev.hours} attendance pts{ev.isCompetition?" + placement bonus":""}</div>
@@ -1680,7 +1680,7 @@ Traditional Karatedo Academy at UMN`);
                 )}
               </div>
               <div style={{textAlign:"right"}}>
-                <div style={{fontSize:12,color:"#ddd"}}>{count} attended</div>
+                <div style={{fontSize:12,color:"#ddd"}}>{ev.type==="rankExam" ? examCountLabel(ev.participants) : `${count} attended`}</div>
                 {isInstructor && (
                   <div style={{display:"flex",gap:4,marginTop:6,justifyContent:"flex-end"}}>
                     {isFuture && (
