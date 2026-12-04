@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.13.02";
+const APP_VERSION = "2.14.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -418,6 +418,15 @@ function canPassExam(from, tested, letter) {
   if (!isKyuRank(tested)) return false;
   if (calcPromotion(from, tested, letter).promoted) return true;
   return tested === from && letter === "E";
+}
+
+// "5 registered" until every student's result has been recorded (new rank applied, or same rank /
+// not passing logged), then "5 tested". Rank-exam participants are registrations until then.
+function examCountLabel(participants) {
+  const list = Object.values(participants || {}).filter(p => p.attended);
+  const n = list.filter(p => p.processed).length;
+  if (list.length > 0 && n === list.length) return `${list.length} tested`;
+  return n > 0 ? `${list.length} registered · ${n} recorded` : `${list.length} registered`;
 }
 
 // ─── Rank-exam results ────────────────────────────────────────────────────────
@@ -1657,7 +1666,7 @@ Traditional Karatedo Academy at UMN`);
                   {hasDetail && <span style={{color:"#ccc",fontSize:14,display:"inline-block",transition:"transform 0.2s",transform:open?"rotate(0deg)":"rotate(-90deg)"}}>⌄</span>}
                 </div>
                 {ev.type==="rankExam" ? (
-                  <div style={{fontSize:12,color:"#ccc"}}>{ev.date} · 🥋 Rank Examination</div>
+                  <div style={{fontSize:12,color:"#ccc"}}>{ev.date} · 🥋 Rank Examination · <strong style={{color:"#C8A04A"}}>{examCountLabel(ev.participants)}</strong></div>
                 ) : (<>
                   <div style={{fontSize:12,color:"#ccc"}}>{ev.date} · {ev.hours}h{ev.isCompetition?" 🏆 Competition":""}</div>
                   <div style={{fontSize:12,color:"#4ade80",marginTop:2}}>{ev.hours} attendance pts{ev.isCompetition?" + placement bonus":""}</div>
@@ -2096,7 +2105,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
           {/* Summary bar */}
           <Card style={{marginBottom:14,background:"linear-gradient(135deg,rgba(200,160,74,0.1),rgba(200,160,74,0.05))",border:"1px solid rgba(200,160,74,0.25)"}}>
             <div style={{fontWeight:700}}>{form.name}</div>
-            <div style={{fontSize:12,color:"#ccc"}}>{form.date}{form.type==="rankExam"?" · Rank Examination":` · ${form.hours}h`} · {participantList.length} participants{form.isCompetition?" · Competition":""}</div>
+            <div style={{fontSize:12,color:"#ccc"}}>{form.date}{form.type==="rankExam"?" · Rank Examination":` · ${form.hours}h`} · {form.type==="rankExam"?examCountLabel(participants):`${participantList.length} participants`}{form.isCompetition?" · Competition":""}</div>
           </Card>
 
           {/* Add mode toggle */}
