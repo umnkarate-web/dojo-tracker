@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.16.01";
+const APP_VERSION = "2.17.00";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1217,8 +1217,103 @@ function getActiveRange(mode, dojoSettings, selectedSemester) {
   return { start: null, end: null, label: "All Time" };
 }
 
+// ─── Dashboard link cards (Documents + Club Links) ───────────────────────────────
+// Stored in settings/dojo as { documents: [{label,url}], clubLinks: [{label,url}] }. Instructors edit; everyone reads.
+const LINK_ICONS = [  // first match on label + host wins; anything else gets 🔗
+  [/venmo/i,"💸"], [/cash\s*app|cash\.app/i,"💵"], [/paypal|zelle/i,"💳"],
+  [/instagram|insta\b/i,"📷"], [/facebook|fb\.com|fb\b/i,"👥"], [/youtube|youtu\.be/i,"▶️"],
+  [/tiktok/i,"🎵"], [/twitter|x\.com|\bx\b/i,"🐦"], [/discord|slack|whatsapp|groupme|signal/i,"💬"],
+  [/mail|email/i,"✉️"], [/web\s*site|website|www\.|homepage|\bhome\b|club site/i,"🌐"],
+];
+function iconForLink(label, url) {
+  let host = ""; try { host = new URL(url).hostname; } catch { /* not a URL */ }
+  const text = `${label} ${host}`;
+  return (LINK_ICONS.find(([re]) => re.test(text)) || [null,"🔗"])[1];
+}
+function cleanLinkList(list) {   // https only, trimmed labels, max 20
+  return (Array.isArray(list) ? list : []).map(x => ({ label: String(x?.label||"").trim().slice(0,60), url: String(x?.url||"").trim() }))
+    .filter(x => { if (!x.label) return false; try { return new URL(x.url).protocol === "https:"; } catch { return false; } })
+    .slice(0, 20);
+}
+function LinkListCard({ title, field, kind, items, isInstructor, db, dojoSettings, setDojoSettings, showToast }) {
+  const [editing, setEditing] = useState(false);
+  const [list, setList] = useState([]);
+  const [label, setLabel] = useState("");
+  const [url, setUrl] = useState("");
+  const [busy, setBusy] = useState(false);
+  const shown = cleanLinkList(items);
+  if (!isInstructor && shown.length === 0) return null;
+  const open = () => { setList(shown); setLabel(""); setUrl(""); setEditing(true); };
+  const move = (i, d) => setList(l => { const n=[...l], j=i+d; if (j<0||j>=n.length) return l; [n[i],n[j]]=[n[j],n[i]]; return n; });
+  const add = () => {
+    const item = cleanLinkList([{ label, url }])[0];
+    if (!item) { showToast("Enter a label and a link that starts with https://", "error"); return; }
+    if (list.length >= 20) { showToast("Up to 20 entries", "error"); return; }
+    setList(l => [...l, item]); setLabel(""); setUrl("");
+  };
+  const done = async () => {
+    setBusy(true);
+    try {
+      const clean = cleanLinkList(list);
+      await setDoc(doc(db, "settings", "dojo"), { [field]: clean }, { merge: true });
+      setDojoSettings(d => ({ ...d, [field]: clean }));
+      setEditing(false);
+    } catch (e) { showToast("Error: " + e.message, "error"); }
+    setBusy(false);
+  };
+  if (editing) return (
+    <Card style={{marginTop:12}}>
+      <div style={{fontWeight:700,color:"#C8A04A",marginBottom:8}}>{kind==="doc"?"📄":"🔗"} Edit {title}</div>
+      {list.length===0 && <div style={{fontSize:12,color:"#bbb",padding:"6px 0"}}>Nothing here yet.</div>}
+      {list.map((x,i)=>(
+        <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"7px 0",borderBottom:"1px solid rgba(255,255,255,0.06)",fontSize:13,gap:8}}>
+          <span style={{minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{kind==="doc"?"📄":iconForLink(x.label,x.url)} {x.label}</span>
+          <span style={{display:"flex",gap:6,flexShrink:0}}>
+            <button aria-label="Move up" onClick={()=>move(i,-1)} disabled={i===0} style={{background:"rgba(255,255,255,0.08)",border:"none",borderRadius:6,color:"#ddd",padding:"3px 8px",cursor:i===0?"not-allowed":"pointer",opacity:i===0?0.35:1}}>▲</button>
+            <button aria-label="Move down" onClick={()=>move(i,1)} disabled={i===list.length-1} style={{background:"rgba(255,255,255,0.08)",border:"none",borderRadius:6,color:"#ddd",padding:"3px 8px",cursor:i===list.length-1?"not-allowed":"pointer",opacity:i===list.length-1?0.35:1}}>▼</button>
+            <button aria-label="Delete" onClick={()=>setList(l=>l.filter((_,k)=>k!==i))} style={{background:"rgba(220,38,38,0.3)",border:"none",borderRadius:6,color:"#fca5a5",padding:"3px 9px",cursor:"pointer"}}>✕</button>
+          </span>
+        </div>
+      ))}
+      <div style={{marginTop:12}}>
+        <FInput label={kind==="doc"?"Label":"Label (e.g. Instagram, Venmo, YouTube)"} value={label} maxLength={60} onChange={e=>setLabel(e.target.value)} />
+        <FInput label="Link (https://…)" type="url" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://" />
+        <div style={{fontSize:11,color:"#bbb",marginBottom:8}}>Only https links · label up to 60 characters · up to 20 entries{kind!=="doc"?" · the icon is chosen from the label":""}</div>
+        <div style={{display:"flex",gap:8}}>
+          <Btn onClick={add} style={{flex:2}}>+ Add</Btn>
+          <Btn variant="ghost" onClick={done} disabled={busy} style={{flex:1}}>{busy?"Saving…":"Done"}</Btn>
+        </div>
+      </div>
+    </Card>
+  );
+  const anchor = { color:"#fff", textDecoration:"none" };
+  return (
+    <Card style={{marginTop:12}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:shown.length?6:0}}>
+        <div style={{fontWeight:700,color:"#C8A04A"}}>{kind==="doc"?"📄":"🔗"} {title}</div>
+        {isInstructor && <Btn variant="ghost" onClick={open} style={{fontSize:11,padding:"3px 10px"}}>✏️ Edit</Btn>}
+      </div>
+      {shown.length===0 && <div style={{fontSize:12,color:"#bbb",marginTop:6}}>Nothing added yet — tap Edit.</div>}
+      {kind==="doc" ? shown.map((x,i)=>(
+        <a key={i} href={x.url} target="_blank" rel="noopener noreferrer" style={{...anchor,display:"flex",alignItems:"center",gap:10,padding:"11px 4px",borderBottom:i<shown.length-1?"1px solid rgba(255,255,255,0.07)":"none",fontSize:14}}>
+          <span>📄</span><span style={{flex:1,textDecoration:"underline dotted",textUnderlineOffset:3}}>{x.label}</span><span style={{color:"#bbb",fontSize:11}}>↗</span>
+        </a>
+      )) : (
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginTop:4}}>
+          {shown.map((x,i)=>{
+            const icon = iconForLink(x.label, x.url);
+            return (
+              <a key={i} href={x.url} target="_blank" rel="noopener noreferrer" style={{...anchor,gridColumn:icon==="🌐"?"span 2":"auto",background:"rgba(255,255,255,0.07)",border:"1px solid rgba(200,160,74,0.35)",borderRadius:10,padding:"10px 6px",textAlign:"center",fontSize:13,fontWeight:700}}>{icon} {x.label}</a>
+            );
+          })}
+        </div>
+      )}
+    </Card>
+  );
+}
+
 // ─── Dashboard ────────────────────────────────────────────────────────────────
-function DashboardView({ profile, trainingDays, events, students, isInstructor, dojoSettings, openMember }) {
+function DashboardView({ profile, trainingDays, events, students, isInstructor, dojoSettings, openMember, db, showToast, setDojoSettings }) {
   const stats = calcStats(profile.id, trainingDays, events, profile.trainingResetDate);
   const beltInfo = getBeltProgress(profile.beltIndex||0, profile.joinDate, profile.beltAchievedDate, stats, profile);
   const today = getLocalToday();
@@ -1318,6 +1413,8 @@ function DashboardView({ profile, trainingDays, events, students, isInstructor, 
           </div>
         )}
       </Card>
+      <LinkListCard title="Documents" field="documents" kind="doc" items={dojoSettings?.documents} isInstructor={isInstructor} db={db} dojoSettings={dojoSettings} setDojoSettings={setDojoSettings} showToast={showToast} />
+      <LinkListCard title="Club Links" field="clubLinks" kind="link" items={dojoSettings?.clubLinks} isInstructor={isInstructor} db={db} dojoSettings={dojoSettings} setDojoSettings={setDojoSettings} showToast={showToast} />
     </div>
   );
 }
