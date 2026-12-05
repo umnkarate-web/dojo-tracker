@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.18.01";
+const APP_VERSION = "2.18.04";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1761,14 +1761,14 @@ Traditional Karatedo Academy at UMN`);
         <h2 style={{margin:0,fontSize:22,fontWeight:800}}>Events</h2>
         {isInstructor && <Btn onClick={()=>setSubview("add")}>+ Add Event</Btn>}
       </div>
-      {/* Participant sort controls — participant lists are instructor-only */}
-      {isInstructor && <div style={{display:"flex",gap:6,marginBottom:14}}>
+      {/* Participant sort controls */}
+      <div style={{display:"flex",gap:6,marginBottom:14}}>
         {[["first","First Name"],["last","Last Name"],["rank","Rank"]].map(([k,l])=>(
           <button key={k} onClick={()=>{ if(sortBy===k){setSortDir(d=>d==="asc"?"desc":"asc");}else{setSortBy(k);setSortDir("asc");} }} style={{flex:1,background:sortBy===k?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.05)",border:sortBy===k?"1px solid rgba(200,160,74,0.5)":"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:sortBy===k?"#C8A04A":"#bbb",padding:"6px 4px",cursor:"pointer",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>
             {l}{sortBy===k?(sortDir==="asc"?" ↑":" ↓"):""}
           </button>
         ))}
-      </div>}
+      </div>
       {events.map(ev => {
         const count = Object.values(ev.participants||{}).filter(p=>p.attended).length;
         const myStatus = ev.participants?.[profile.id];
@@ -1831,7 +1831,7 @@ Traditional Karatedo Academy at UMN`);
               </div>
             )}
             {!isInstructor && !myStatus?.attended && <div style={{fontSize:12,color:"#bbb",marginTop:4}}>You did not attend this event.</div>}
-            {isInstructor && count > 0 && (
+            {count > 0 && (
               <div style={{marginTop:10,borderTop:"1px solid rgba(255,255,255,0.07)",paddingTop:10}}>
                 {sortParticipants(
                   Object.entries(ev.participants||{})
@@ -1849,9 +1849,9 @@ Traditional Karatedo Academy at UMN`);
                       <div key={uid} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"4px 0",fontSize:12}}>
                         <span><NameLink id={uid} openMember={openMember}>{s.name}</NameLink></span>
                         <div style={{textAlign:"right"}}>
-                          <span style={{color:"#ccc",marginRight:8}}>{o.currentCode} →</span>
-                          <span style={{fontWeight:800,color:!o.hasResult?"#bbb":o.passed?"#4ade80":"#f87171",marginRight:8}}>{o.hasResult?o.resultCode:"pending"}</span>
-                          <span style={{color:p.examFeePaid?"#4ade80":"#fde047"}}>{p.examFeePaid?"✓ paid":"unpaid"}</span>
+                          {isInstructor && <span style={{color:"#ccc",marginRight:8}}>{o.currentCode} →</span>}
+                          <span style={{fontWeight:800,color:!isInstructor?"#fff":!o.hasResult?"#bbb":o.passed?"#4ade80":"#f87171",marginRight:8}}>{o.hasResult?o.resultCode:"pending"}</span>
+                          {isInstructor && <span style={{color:p.examFeePaid?"#4ade80":"#fde047"}}>{p.examFeePaid?"✓ paid":"unpaid"}</span>}
                         </div>
                       </div>
                     );
@@ -1862,7 +1862,7 @@ Traditional Karatedo Academy at UMN`);
                       <span><NameLink id={uid} openMember={openMember}>{s.name}</NameLink></span>
                       <div style={{textAlign:"right"}}>
                         {getParticipantPlacements(p).map((pl,i)=><span key={i} style={{color:"#C8A04A",marginRight:8}}>🏅 {pl.placement}{["st","nd","rd","th"][pl.placement-1]}{pl.category?" "+pl.category:""}</span>)}
-                        <span style={{color:"#4ade80"}}>+{pts.toFixed(0)} pts</span>
+                        {isInstructor && <span style={{color:"#4ade80"}}>+{pts.toFixed(0)} pts</span>}
                       </div>
                     </div>
                   );
