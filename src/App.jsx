@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.14.02";
+const APP_VERSION = "2.15.00";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -799,6 +799,14 @@ function Modal({ title, onClose, required, children }) {
   );
 }
 
+// A member's name that opens their info view (staff only — openMember is null for students, so it renders as plain text)
+function NameLink({ id, openMember, children, style }) {
+  if (!openMember || !id) return <>{children}</>;
+  const go = e => { e.stopPropagation(); openMember(id); };
+  return <span role="link" tabIndex={0} onClick={go} onKeyDown={e=>{ if (e.key==="Enter"||e.key===" ") { e.preventDefault(); go(e); } }}
+    style={{cursor:"pointer",textDecoration:"underline dotted",textUnderlineOffset:3,...style}}>{children}</span>;
+}
+
 function Spinner() {
   return <div style={{display:"flex",justifyContent:"center",padding:40}}><div style={{width:36,height:36,border:"3px solid rgba(200,160,74,0.2)",borderTop:"3px solid #C8A04A",borderRadius:"50%",animation:"spin 0.8s linear infinite"}} /><style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style></div>;
 }
@@ -988,6 +996,7 @@ function KarateAppInner() {
   const [events, setEvents] = useState([]);
   const [students, setStudents] = useState([]);
   const [dojoSettings, setDojoSettings] = useState(null);
+  const [focusId, setFocusId] = useState(null);   // member to open in the Students / Members tab
   const [dataLoaded, setDataLoaded] = useState(false);
 
   const showToast = (msg, type="success") => { setToast({msg,type}); setTimeout(()=>setToast(null),3500); };
@@ -1030,6 +1039,7 @@ function KarateAppInner() {
   const isInstructor = profile.role === "instructor";
   const isManager    = profile.role === "manager";
   const isStaff      = isInstructor || isManager; // staff can see member list
+  const openMember   = isStaff ? (id => { setFocusId(id); setView(isInstructor ? "students" : "members"); }) : null;
 
   const navItems = isInstructor
     ? [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"students",label:"Students",icon:"👥"},{id:"report",label:"Reports",icon:"📊"},{id:"settings",label:"Settings",icon:"⚙️"}]
@@ -1038,7 +1048,7 @@ function KarateAppInner() {
       : [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}];
 
   const needsContact = dataLoaded && (!String(profile.phone||"").trim() || !String(profile.dob||"").trim());
-  const shared = { profile, trainingDays, setTrainingDays, events, setEvents, students, setStudents, showToast, db, auth, secondaryAuth, isInstructor, isManager, isStaff, loadData, dojoSettings, setDojoSettings };
+  const shared = { openMember, focusId, clearFocus: ()=>setFocusId(null), profile, trainingDays, setTrainingDays, events, setEvents, students, setStudents, showToast, db, auth, secondaryAuth, isInstructor, isManager, isStaff, loadData, dojoSettings, setDojoSettings };
 
   return (
     <div style={{minHeight:"100vh",background:"linear-gradient(160deg,#0a0a1a 0%,#12122a 50%,#0d0d20 100%)",color:"#fff",fontFamily:"'Segoe UI',system-ui,sans-serif",display:"flex",flexDirection:"column",maxWidth:480,margin:"0 auto"}}>
@@ -1199,7 +1209,7 @@ function getActiveRange(mode, dojoSettings, selectedSemester) {
 }
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────
-function DashboardView({ profile, trainingDays, events, students, isInstructor, dojoSettings }) {
+function DashboardView({ profile, trainingDays, events, students, isInstructor, dojoSettings, openMember }) {
   const stats = calcStats(profile.id, trainingDays, events, profile.trainingResetDate);
   const beltInfo = getBeltProgress(profile.beltIndex||0, profile.joinDate, profile.beltAchievedDate, stats, profile);
   const today = getLocalToday();
@@ -1282,7 +1292,7 @@ function DashboardView({ profile, trainingDays, events, students, isInstructor, 
                   {medal||`#${i+1}`}
                 </span>
                 <div>
-                  <div style={{fontSize:13,fontWeight:isMe?800:600,color:isMe?"#C8A04A":"#fff"}}>{s.name}{isMe?" (You)":""}</div>
+                  <div style={{fontSize:13,fontWeight:isMe?800:600,color:isMe?"#C8A04A":"#fff"}}><NameLink id={s.id} openMember={openMember}>{s.name}</NameLink>{isMe?" (You)":""}</div>
                   <BeltBadge beltIndex={s.beltIndex||0} />
                 </div>
               </div>
@@ -1304,7 +1314,7 @@ function DashboardView({ profile, trainingDays, events, students, isInstructor, 
 }
 
 // ─── Check-In ─────────────────────────────────────────────────────────────────
-function CheckInView({ profile, trainingDays, setTrainingDays, students, showToast, db, isInstructor, dojoSettings }) {
+function CheckInView({ profile, trainingDays, setTrainingDays, students, showToast, db, isInstructor, dojoSettings, openMember }) {
   const today = getLocalToday();
   const [geoStatus, setGeoStatus] = useState("idle");
   const [selectedId, setSelectedId] = useState(profile.id);
@@ -1445,7 +1455,7 @@ function CheckInView({ profile, trainingDays, setTrainingDays, students, showToa
           ?<div style={{color:"#bbb",fontSize:13}}>No one checked in yet.</div>
           :checkedIn.map(u=>(
             <div key={u.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"7px 0",borderBottom:"1px solid rgba(255,255,255,0.06)"}}>
-              <span style={{fontSize:13}}>{u.name}</span>
+              <span style={{fontSize:13}}><NameLink id={u.id} openMember={openMember}>{u.name}</NameLink></span>
               <BeltBadge beltIndex={u.beltIndex||0} />
             </div>
           ))}
@@ -1455,7 +1465,7 @@ function CheckInView({ profile, trainingDays, setTrainingDays, students, showToa
 }
 
 // ─── Training Days ────────────────────────────────────────────────────────────
-function TrainingDaysView({ trainingDays, setTrainingDays, students, profile, isInstructor, showToast, db }) {
+function TrainingDaysView({ trainingDays, setTrainingDays, students, profile, isInstructor, showToast, db, openMember }) {
   const [filterMonth, setFilterMonth] = useState("");
   const [editId, setEditId] = useState(null);
   const [expandedIds, setExpandedIds] = useState({});
@@ -1533,7 +1543,7 @@ function TrainingDaysView({ trainingDays, setTrainingDays, students, profile, is
                   ?<div style={{fontSize:12,color:"#bbb",marginBottom:8}}>No attendees recorded.</div>
                   :attendees.map(u=>(
                     <div key={u.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"6px 0",borderBottom:"1px solid rgba(255,255,255,0.05)"}}>
-                      <span style={{fontSize:13,color:u.id===profile.id?"#C8A04A":"#fff",fontWeight:u.id===profile.id?700:400}}>{u.name}{u.id===profile.id?" (You)":""}</span>
+                      <span style={{fontSize:13,color:u.id===profile.id?"#C8A04A":"#fff",fontWeight:u.id===profile.id?700:400}}><NameLink id={u.id} openMember={openMember}>{u.name}</NameLink>{u.id===profile.id?" (You)":""}</span>
                       <div style={{display:"flex",gap:8,alignItems:"center"}}>
                         <BeltBadge beltIndex={u.beltIndex||0} />
                         {isInstructor && editId===td.id && (
@@ -1576,7 +1586,7 @@ function TrainingDaysView({ trainingDays, setTrainingDays, students, profile, is
 }
 
 // ─── Events ───────────────────────────────────────────────────────────────────
-function EventsView({ events, setEvents, students, setStudents, profile, isInstructor, showToast, db, dojoSettings }) {
+function EventsView({ events, setEvents, students, setStudents, profile, isInstructor, showToast, db, dojoSettings, openMember }) {
   const [subview,   setSubview]   = useState("list"); // list | add
   const [editingEv, setEditingEv] = useState(null);
   const [sortBy,    setSortBy]    = useState("first"); // first | last
@@ -1722,7 +1732,7 @@ Traditional Karatedo Academy at UMN`);
                     const o = examOutcome(p, s, ev.date);
                     return (
                       <div key={uid} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"4px 0",fontSize:12}}>
-                        <span>{s.name}</span>
+                        <span><NameLink id={uid} openMember={openMember}>{s.name}</NameLink></span>
                         <div style={{textAlign:"right"}}>
                           <span style={{color:"#ccc",marginRight:8}}>{o.currentCode} →</span>
                           <span style={{fontWeight:800,color:!o.hasResult?"#bbb":o.passed?"#4ade80":"#f87171",marginRight:8}}>{o.hasResult?o.resultCode:"pending"}</span>
@@ -1734,7 +1744,7 @@ Traditional Karatedo Academy at UMN`);
                   const pts = parseFloat(p.hoursAttended||ev.hours||0) + getParticipantPtBonus(p, ev.isCompetition);
                   return (
                     <div key={uid} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"4px 0",fontSize:12}}>
-                      <span>{s.name}</span>
+                      <span><NameLink id={uid} openMember={openMember}>{s.name}</NameLink></span>
                       <div style={{textAlign:"right"}}>
                         {getParticipantPlacements(p).map((pl,i)=><span key={i} style={{color:"#C8A04A",marginRight:8}}>🏅 {pl.placement}{["st","nd","rd","th"][pl.placement-1]}{pl.category?" "+pl.category:""}</span>)}
                         <span style={{color:"#4ade80"}}>+{pts.toFixed(0)} pts</span>
@@ -2329,9 +2339,15 @@ function CSVEventModal({ event, onUpload, onClose }) {
 }
 
 // ─── Students ─────────────────────────────────────────────────────────────────
-function StudentsView({ students, setStudents, trainingDays, events, showToast, db, secondaryAuth, dojoSettings }) {
+function StudentsView({ students, setStudents, trainingDays, events, showToast, db, secondaryAuth, dojoSettings, focusId, clearFocus }) {
   const [view, setView] = useState("list"); // list | add | edit | detail | csv
   const [selected, setSelected] = useState(null);
+  useEffect(() => {   // a name tapped elsewhere in the app opens that member's info
+    if (!focusId) return;
+    const m = students.find(u => u.id === focusId);
+    if (m) { setSelected(m); setView("detail"); }
+    clearFocus && clearFocus();
+  }, [focusId]); // eslint-disable-line react-hooks/exhaustive-deps
   const memberListSort = useState("last"); // ["last"|"first"|"rank", setter]
   const [studentSortDir, setStudentSortDir] = useState("asc"); // asc|desc
   const [search, setSearch] = useState("");
@@ -3027,9 +3043,15 @@ function RankExamEntry({ student, db, showToast, setStudents, onBack }) {
 }
 
 // ─── Members View (Manager role) ─────────────────────────────────────────────
-function MembersView({ profile, students, setStudents, showToast, db, secondaryAuth, dojoSettings }) {
+function MembersView({ profile, students, setStudents, showToast, db, secondaryAuth, dojoSettings, focusId, clearFocus, openMember }) {
   const [selected, setSelected] = useState(null);
   const [editForm, setEditForm] = useState(null);
+  useEffect(() => {   // a name tapped elsewhere in the app opens that member's info
+    if (!focusId) return;
+    const m = students.find(u => u.id === focusId);
+    if (m) { setSelected(m); setEditForm(null); }
+    clearFocus && clearFocus();
+  }, [focusId]); // eslint-disable-line react-hooks/exhaustive-deps
   const [busy, setBusy] = useState(false);
   const [sortBy, setSortBy] = useState("last");
   const [addingNew, setAddingNew] = useState(false);
@@ -3167,7 +3189,7 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
 
   // ── List view
   // Non-paying card shown above the list
-  const nonPayingSection = <NonPayingMembers students={students} dojoSettings={dojoSettings} />;
+  const nonPayingSection = <NonPayingMembers students={students} dojoSettings={dojoSettings} openMember={openMember} />;
   const active   = sorted.filter(s => s.isActive !== false);
   const inactive = sorted.filter(s => s.isActive === false);
   const renderCard = s => (
@@ -3290,7 +3312,7 @@ function ManagerAddMember({ db, secondaryAuth, students, setStudents, showToast,
 
 // ─── Non-Paying Members ───────────────────────────────────────────────────────
 // Shared by ReportView (instructor) and MembersView (manager)
-function NonPayingMembers({ students, dojoSettings }) {
+function NonPayingMembers({ students, dojoSettings, openMember }) {
   const [expanded, setExpanded] = useState(true);
 
   const nonPaying = students.filter(s =>
@@ -3342,7 +3364,7 @@ Traditional Karatedo Academy at UMN`);
             return (
               <div key={s.id} style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'7px 0',borderBottom:'1px solid rgba(255,255,255,0.06)'}}>
                 <div>
-                  <div style={{fontSize:13,fontWeight:600,color:'#fff'}}>{s.name}</div>
+                  <div style={{fontSize:13,fontWeight:600,color:'#fff'}}><NameLink id={s.id} openMember={openMember}>{s.name}</NameLink></div>
                   <div style={{fontSize:11,color:'#bbb'}}>{getMembershipFeeLabel(s.membershipFeeType)}</div>
                 </div>
                 <div style={{textAlign:'right'}}>
@@ -3362,7 +3384,7 @@ Traditional Karatedo Academy at UMN`);
 }
 
 // ─── Reports ──────────────────────────────────────────────────────────────────
-function ReportView({ students, trainingDays, events, dojoSettings, setStudents }) {
+function ReportView({ students, trainingDays, events, dojoSettings, setStudents, openMember }) {
   const [sortBy,           setSortBy]           = useState("points");
   const [sortDir,          setSortDir]          = useState("desc");
   const [search,           setSearch]           = useState("");
@@ -3542,7 +3564,7 @@ Traditional Karatedo Academy at UMN`);
         <Btn onClick={copyReport} variant="ghost" style={{fontSize:11,padding:"6px 10px"}}>📋 Copy</Btn>
       </div>
 
-      <NonPayingMembers students={students} dojoSettings={dojoSettings} />
+      <NonPayingMembers students={students} dojoSettings={dojoSettings} openMember={openMember} />
       {/* Action bar */}
       {!selectMode ? (
         <div style={{marginBottom:14}}>
@@ -3609,7 +3631,7 @@ Traditional Karatedo Academy at UMN`);
                   <div>
                     <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:4}}>
                       {!selectMode&&showRank&&<span style={{color:i<3?"#C8A04A":"#bbb",fontWeight:800}}>#{i+1}</span>}
-                      <span style={{fontWeight:700}}>{r.name}</span>
+                      <span style={{fontWeight:700}}>{selectMode ? r.name : <NameLink id={r.id} openMember={openMember}>{r.name}</NameLink>}</span>
                     </div>
                     <BeltBadge beltIndex={r.beltIndex||0} />
                   </div>
