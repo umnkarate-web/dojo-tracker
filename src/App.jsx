@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.17.00";
+const APP_VERSION = "2.17.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1241,16 +1241,20 @@ function LinkListCard({ title, field, kind, items, isInstructor, db, dojoSetting
   const [label, setLabel] = useState("");
   const [url, setUrl] = useState("");
   const [busy, setBusy] = useState(false);
+  const [editIdx, setEditIdx] = useState(null);   // entry being changed (null = adding a new one)
   const shown = cleanLinkList(items);
   if (!isInstructor && shown.length === 0) return null;
-  const open = () => { setList(shown); setLabel(""); setUrl(""); setEditing(true); };
-  const move = (i, d) => setList(l => { const n=[...l], j=i+d; if (j<0||j>=n.length) return l; [n[i],n[j]]=[n[j],n[i]]; return n; });
+  const open = () => { setList(shown); setLabel(""); setUrl(""); setEditIdx(null); setEditing(true); };
+  const move = (i, d) => { setEditIdx(null); setLabel(""); setUrl(""); setList(l => { const n=[...l], j=i+d; if (j<0||j>=n.length) return l; [n[i],n[j]]=[n[j],n[i]]; return n; }); };
   const add = () => {
     const item = cleanLinkList([{ label, url }])[0];
     if (!item) { showToast("Enter a label and a link that starts with https://", "error"); return; }
-    if (list.length >= 20) { showToast("Up to 20 entries", "error"); return; }
-    setList(l => [...l, item]); setLabel(""); setUrl("");
+    if (editIdx !== null) setList(l => l.map((x, k) => k === editIdx ? item : x));
+    else { if (list.length >= 20) { showToast("Up to 20 entries", "error"); return; } setList(l => [...l, item]); }
+    setLabel(""); setUrl(""); setEditIdx(null);
   };
+  const pick = i => { if (editIdx === i) { setEditIdx(null); setLabel(""); setUrl(""); } else { setEditIdx(i); setLabel(list[i].label); setUrl(list[i].url); } };
+  const remove = i => { setList(l => l.filter((_, k) => k !== i)); if (editIdx !== null) { setEditIdx(null); setLabel(""); setUrl(""); } };
   const done = async () => {
     setBusy(true);
     try {
@@ -1267,20 +1271,22 @@ function LinkListCard({ title, field, kind, items, isInstructor, db, dojoSetting
       {list.length===0 && <div style={{fontSize:12,color:"#bbb",padding:"6px 0"}}>Nothing here yet.</div>}
       {list.map((x,i)=>(
         <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"7px 0",borderBottom:"1px solid rgba(255,255,255,0.06)",fontSize:13,gap:8}}>
-          <span style={{minWidth:0,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{kind==="doc"?"📄":iconForLink(x.label,x.url)} {x.label}</span>
+          <span role="button" tabIndex={0} aria-label={"Edit "+x.label} onClick={()=>pick(i)} onKeyDown={e=>{ if (e.key==="Enter"||e.key===" ") { e.preventDefault(); pick(i); } }} style={{minWidth:0,flex:1,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",cursor:"pointer",color:editIdx===i?"#C8A04A":"#fff",fontWeight:editIdx===i?800:400}}>{kind==="doc"?"📄":iconForLink(x.label,x.url)} {x.label} <span style={{color:"#bbb",fontSize:11}}>✎</span></span>
           <span style={{display:"flex",gap:6,flexShrink:0}}>
             <button aria-label="Move up" onClick={()=>move(i,-1)} disabled={i===0} style={{background:"rgba(255,255,255,0.08)",border:"none",borderRadius:6,color:"#ddd",padding:"3px 8px",cursor:i===0?"not-allowed":"pointer",opacity:i===0?0.35:1}}>▲</button>
             <button aria-label="Move down" onClick={()=>move(i,1)} disabled={i===list.length-1} style={{background:"rgba(255,255,255,0.08)",border:"none",borderRadius:6,color:"#ddd",padding:"3px 8px",cursor:i===list.length-1?"not-allowed":"pointer",opacity:i===list.length-1?0.35:1}}>▼</button>
-            <button aria-label="Delete" onClick={()=>setList(l=>l.filter((_,k)=>k!==i))} style={{background:"rgba(220,38,38,0.3)",border:"none",borderRadius:6,color:"#fca5a5",padding:"3px 9px",cursor:"pointer"}}>✕</button>
+            <button aria-label="Delete" onClick={()=>remove(i)} style={{background:"rgba(220,38,38,0.3)",border:"none",borderRadius:6,color:"#fca5a5",padding:"3px 9px",cursor:"pointer"}}>✕</button>
           </span>
         </div>
       ))}
       <div style={{marginTop:12}}>
+        <div style={{fontSize:12,color:"#C8A04A",fontWeight:700,marginBottom:6}}>{editIdx!==null?"Changing “"+list[editIdx]?.label+"” — edit below, then Save change":"Tap an entry above to change it, or add a new one"}</div>
         <FInput label={kind==="doc"?"Label":"Label (e.g. Instagram, Venmo, YouTube)"} value={label} maxLength={60} onChange={e=>setLabel(e.target.value)} />
         <FInput label="Link (https://…)" type="url" value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://" />
         <div style={{fontSize:11,color:"#bbb",marginBottom:8}}>Only https links · label up to 60 characters · up to 20 entries{kind!=="doc"?" · the icon is chosen from the label":""}</div>
         <div style={{display:"flex",gap:8}}>
-          <Btn onClick={add} style={{flex:2}}>+ Add</Btn>
+          <Btn onClick={add} style={{flex:2}}>{editIdx!==null?"Save change":"+ Add"}</Btn>
+          {editIdx!==null && <Btn variant="ghost" onClick={()=>pick(editIdx)} style={{flex:1}}>Cancel</Btn>}
           <Btn variant="ghost" onClick={done} disabled={busy} style={{flex:1}}>{busy?"Saving…":"Done"}</Btn>
         </div>
       </div>
