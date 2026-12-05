@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.16.00";
+const APP_VERSION = "2.16.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1098,6 +1098,15 @@ function KarateAppInner() {
 // Top-level export wraps with AppErrorBoundary so any uncaught crash
 // shows a readable screen instead of a blank white page.
 export default function KarateApp() {
+  // Black page behind the app (the app column is centred and max 480px wide) on every screen size
+  useEffect(() => {
+    try {
+      for (const el of [document.documentElement, document.body]) { el.style.background = "#000"; el.style.margin = "0"; }
+      let m = document.querySelector('meta[name="theme-color"]');
+      if (!m) { m = document.createElement("meta"); m.name = "theme-color"; document.head.appendChild(m); }
+      m.content = "#000000";
+    } catch { /* non-browser environment */ }
+  }, []);
   return (
     <AppErrorBoundary>
       <KarateAppInner />
