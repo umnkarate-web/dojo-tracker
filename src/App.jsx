@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.17.01";
+const APP_VERSION = "2.18.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1045,7 +1045,7 @@ function KarateAppInner() {
     ? [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"students",label:"Students",icon:"👥"},{id:"report",label:"Reports",icon:"📊"},{id:"settings",label:"Settings",icon:"⚙️"}]
     : isManager
       ? [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"members",label:"Members",icon:"👥"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}]
-      : [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}];
+      : [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}];
 
   const needsContact = dataLoaded && (!String(profile.phone||"").trim() || !String(profile.dob||"").trim());
   const shared = { openMember, focusId, clearFocus: ()=>setFocusId(null), profile, trainingDays, setTrainingDays, events, setEvents, students, setStudents, showToast, db, auth, secondaryAuth, isInstructor, isManager, isStaff, loadData, dojoSettings, setDojoSettings };
@@ -1761,14 +1761,14 @@ Traditional Karatedo Academy at UMN`);
         <h2 style={{margin:0,fontSize:22,fontWeight:800}}>Events</h2>
         {isInstructor && <Btn onClick={()=>setSubview("add")}>+ Add Event</Btn>}
       </div>
-      {/* Participant sort controls */}
-      <div style={{display:"flex",gap:6,marginBottom:14}}>
+      {/* Participant sort controls — participant lists are instructor-only */}
+      {isInstructor && <div style={{display:"flex",gap:6,marginBottom:14}}>
         {[["first","First Name"],["last","Last Name"],["rank","Rank"]].map(([k,l])=>(
           <button key={k} onClick={()=>{ if(sortBy===k){setSortDir(d=>d==="asc"?"desc":"asc");}else{setSortBy(k);setSortDir("asc");} }} style={{flex:1,background:sortBy===k?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.05)",border:sortBy===k?"1px solid rgba(200,160,74,0.5)":"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:sortBy===k?"#C8A04A":"#bbb",padding:"6px 4px",cursor:"pointer",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>
             {l}{sortBy===k?(sortDir==="asc"?" ↑":" ↓"):""}
           </button>
         ))}
-      </div>
+      </div>}
       {events.map(ev => {
         const count = Object.values(ev.participants||{}).filter(p=>p.attended).length;
         const myStatus = ev.participants?.[profile.id];
