@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.15.00";
+const APP_VERSION = "2.16.00";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1589,7 +1589,7 @@ function TrainingDaysView({ trainingDays, setTrainingDays, students, profile, is
 function EventsView({ events, setEvents, students, setStudents, profile, isInstructor, showToast, db, dojoSettings, openMember }) {
   const [subview,   setSubview]   = useState("list"); // list | add
   const [editingEv, setEditingEv] = useState(null);
-  const [sortBy,    setSortBy]    = useState("first"); // first | last
+  const [sortBy,    setSortBy]    = useState("first"); // first | last | rank
   const [sortDir,   setSortDir]   = useState("asc");   // asc | desc
   // Per-event expand/collapse. Holds only events the user has tapped; every other event
   // follows the default: the most recent event is open, all others are closed.
@@ -1599,10 +1599,13 @@ function EventsView({ events, setEvents, students, setStudents, profile, isInstr
   const sortParticipants = (entries) => {
     const firstName = n => n?.trim().split(" ")[0] || "";
     const lastName  = n => n?.trim().split(" ").slice(-1)[0] || "";
-    return [...entries].sort(([,, a], [,, b]) => {
+    const rankOf = uid => students.find(st => st.id === uid)?.beltIndex || 0;
+    const dir = sortDir === "asc" ? 1 : -1;
+    return [...entries].sort(([ua,, a], [ub,, b]) => {
+      if (sortBy === "rank") return dir * (rankOf(ua) - rankOf(ub)) || lastName(a).localeCompare(lastName(b)) || firstName(a).localeCompare(firstName(b));
       const aName = sortBy === "last" ? lastName(a) : firstName(a);
       const bName = sortBy === "last" ? lastName(b) : firstName(b);
-      return sortDir === "asc" ? aName.localeCompare(bName) : bName.localeCompare(aName);
+      return dir * aName.localeCompare(bName);
     });
   };
 
@@ -1648,7 +1651,7 @@ Traditional Karatedo Academy at UMN`);
       </div>
       {/* Participant sort controls */}
       <div style={{display:"flex",gap:6,marginBottom:14}}>
-        {[["first","First Name"],["last","Last Name"]].map(([k,l])=>(
+        {[["first","First Name"],["last","Last Name"],["rank","Rank"]].map(([k,l])=>(
           <button key={k} onClick={()=>{ if(sortBy===k){setSortDir(d=>d==="asc"?"desc":"asc");}else{setSortBy(k);setSortDir("asc");} }} style={{flex:1,background:sortBy===k?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.05)",border:sortBy===k?"1px solid rgba(200,160,74,0.5)":"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:sortBy===k?"#C8A04A":"#bbb",padding:"6px 4px",cursor:"pointer",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>
             {l}{sortBy===k?(sortDir==="asc"?" ↑":" ↓"):""}
           </button>
