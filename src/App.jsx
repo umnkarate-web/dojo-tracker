@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.19.02";
+const APP_VERSION = "2.19.03";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1397,7 +1397,7 @@ function CalendarCard({ dojoSettings, setDojoSettings, isInstructor, db, showToa
         </div>
       ) : (<>
         <iframe title="Club calendar" src={url} loading="lazy" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"
-          style={{width:"100%",height:380,border:0,borderRadius:10,background:"#fff"}} />
+          style={{width:"100%",height:380,border:0,borderRadius:10,background:"#fff",filter:"invert(1) hue-rotate(180deg)"}} />   {/* Google offers no dark theme for embeds: inverting the white page gives black with white text, hue-rotate keeps event colours close to the originals */}
         <a href={url} target="_blank" rel="noopener noreferrer" style={{display:"block",marginTop:8,fontSize:12,color:"#C8A04A",textAlign:"right",textDecoration:"none"}}>Open in Google Calendar ↗</a>
       </>)}
     </Card>
