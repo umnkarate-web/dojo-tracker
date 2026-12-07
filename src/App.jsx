@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.19.01";
+const APP_VERSION = "2.19.02";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1347,6 +1347,63 @@ function LinkListCard({ title, field, kind, items, isInstructor, db, dojoSetting
   );
 }
 
+// ─── Club calendar (embedded Google Calendar). The link lives in settings/dojo.calendarUrl; instructors can change it. ───
+const DEFAULT_CALENDAR_URL = "https://calendar.google.com/calendar/u/0/embed?color=%239fe1e7&src=tka-umn@umn.edu";
+// Only Google Calendar embed links are accepted. "/u/0" (account picker) is dropped so everyone sees the same calendar,
+// and a compact agenda view is used on phones unless the link says otherwise (add &mode=MONTH to change).
+function cleanCalendarUrl(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    if (u.protocol !== "https:" || u.hostname !== "calendar.google.com") return null;
+    u.pathname = u.pathname.replace(/^\/calendar\/u\/\d+\//, "/calendar/");
+    if (!u.pathname.startsWith("/calendar/embed")) return null;
+    if (!u.searchParams.has("src")) return null;
+    if (!u.searchParams.has("mode")) u.searchParams.set("mode", "AGENDA");
+    return u.toString();
+  } catch { return null; }
+}
+function CalendarCard({ dojoSettings, setDojoSettings, isInstructor, db, showToast }) {
+  const saved = dojoSettings?.calendarUrl;
+  const url = cleanCalendarUrl(saved) || cleanCalendarUrl(DEFAULT_CALENDAR_URL);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const save = async (value) => {
+    const clean = value === "" ? "" : cleanCalendarUrl(value);
+    if (clean === null) { showToast("Use a Google Calendar embed link (https://calendar.google.com/calendar/embed?src=…)", "error"); return; }
+    setBusy(true);
+    try {
+      await setDoc(doc(db, "settings", "dojo"), { calendarUrl: clean }, { merge: true });
+      setDojoSettings(d => ({ ...d, calendarUrl: clean }));
+      setEditing(false); showToast(clean ? "Calendar link updated" : "Calendar reset to the default");
+    } catch (e) { showToast("Error: " + e.message, "error"); }
+    setBusy(false);
+  };
+  return (
+    <Card style={{marginBottom:14}}>
+      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+        <div style={{fontWeight:700,color:"#C8A04A"}}>🗓️ Club Calendar</div>
+        {isInstructor && !editing && <Btn variant="ghost" onClick={()=>{ setDraft(saved || DEFAULT_CALENDAR_URL); setEditing(true); }} style={{fontSize:11,padding:"3px 10px"}}>✏️ Edit</Btn>}
+      </div>
+      {editing ? (
+        <div>
+          <FInput label="Google Calendar embed link" type="url" value={draft} onChange={e=>setDraft(e.target.value)} placeholder="https://calendar.google.com/calendar/embed?src=…" />
+          <div style={{fontSize:11,color:"#bbb",marginBottom:8}}>In Google Calendar: Settings → the calendar → Integrate calendar → “Embed code”, copy the address inside src="…". The calendar must be shared publicly (or with everyone who will view it) to show up here. Add &amp;mode=MONTH for a month grid; the default is a compact agenda.</div>
+          <div style={{display:"flex",gap:8}}>
+            <Btn onClick={()=>save(draft)} disabled={busy} style={{flex:2}}>{busy?"Saving…":"Save"}</Btn>
+            <Btn variant="ghost" onClick={()=>save("")} disabled={busy} style={{flex:1}}>Reset</Btn>
+            <Btn variant="ghost" onClick={()=>setEditing(false)} style={{flex:1}}>Cancel</Btn>
+          </div>
+        </div>
+      ) : (<>
+        <iframe title="Club calendar" src={url} loading="lazy" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+          style={{width:"100%",height:380,border:0,borderRadius:10,background:"#fff"}} />
+        <a href={url} target="_blank" rel="noopener noreferrer" style={{display:"block",marginTop:8,fontSize:12,color:"#C8A04A",textAlign:"right",textDecoration:"none"}}>Open in Google Calendar ↗</a>
+      </>)}
+    </Card>
+  );
+}
+
 // ─── Dashboard ────────────────────────────────────────────────────────────────
 function DashboardView({ profile, trainingDays, events, students, isInstructor, dojoSettings, openMember, db, showToast, setDojoSettings }) {
   const stats = calcStats(profile.id, trainingDays, events, profile.trainingResetDate);
@@ -1410,6 +1467,9 @@ function DashboardView({ profile, trainingDays, events, students, isInstructor, 
           ?<div><span style={{color:"#4ade80",fontWeight:700}}>✅ Session active</span><span style={{fontSize:12,color:"#ddd",marginLeft:8}}>{todaySession.attendees?.length||0} checked in</span></div>
           :<div style={{color:"#bbb",fontSize:13}}>No session recorded yet.</div>}
       </Card>
+
+      {/* Club calendar */}
+      <CalendarCard dojoSettings={dojoSettings} setDojoSettings={setDojoSettings} isInstructor={isInstructor} db={db} showToast={showToast} />
 
       {/* Leaderboard */}
       <Card>
