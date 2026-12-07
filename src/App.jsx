@@ -208,7 +208,7 @@ function getAakfFees(dojoSettings) {
   return dojoSettings?.aakfFees || DEFAULT_AAKF_FEES;
 }
 // Rank-exam fee, by the belt level being tested (index 1 = 8th Kyu … 8 = 1st Kyu).
-const DEFAULT_EXAM_FEES = { 1:"10", 2:"20", 3:"20", 4:"20", 5:"20", 6:"20", 7:"20", 8:"20" };
+const DEFAULT_EXAM_FEES = { 1:"10", 2:"20", 3:"20", 4:"20", 5:"20", 6:"20", 7:"20", 8:"20", 9:"100", 10:"200" };   // 9 = Shodan, 10 = Nidan
 function getExamFees(dojoSettings) {
   return { ...DEFAULT_EXAM_FEES, ...(dojoSettings?.examFees || {}) };
 }
@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.18.04";
+const APP_VERSION = "2.19.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -351,6 +351,15 @@ const BELT_CODES = [
 function isKyuRank(beltIndex) {
   return beltIndex <= 8;
 }
+
+// Levels a rank exam can test: 8th Kyu … 1st Kyu, plus Shodan (9) and Nidan (10).
+// Dan exams have no S/E grade: a result is just Pass or Not passed.
+function isExamLevel(i) { return i >= 1 && (i <= 8 || i === 9 || i === 10); }
+// Who may test: Shodan ← 2nd and 1st Kyu only; Nidan ← Shodan. A pass always earns the rank tested.
+function danExamEligible(from, tested) { return tested === 9 ? from === 7 || from === 8 : tested === 10 ? from === 9 : false; }
+// A 2nd Kyu who does not pass the Shodan exam can still be awarded 1st Kyu (code S1) — recorded as awarded: 8.
+function danAward(from, tested, awarded) { return tested === 9 && from === 7 && Number(awarded) === 8 ? 8 : null; }
+function examTarget(from, tested) { return tested; }
 
 function getRankCode(beltIndex, result) {
   if (!isKyuRank(beltIndex)) return BELT_LEVELS[beltIndex]?.kyu || "";
@@ -402,8 +411,11 @@ function parseRankCode(code) {
 }
 
 function calcPromotion(currentBeltIndex, examBeltIndex, result) {
-  // S/E promotions only valid for Kyu ranks (0–8)
-  if (!isKyuRank(examBeltIndex)) return { promoted: false, newBeltIndex: currentBeltIndex, levelsAdvanced: 0 };
+  if (!isKyuRank(examBeltIndex)) {   // Shodan / Nidan exam: pass is recorded as "S"
+    const t = examTarget(currentBeltIndex, examBeltIndex);
+    if (result !== "S" || !danExamEligible(currentBeltIndex, examBeltIndex) || t <= currentBeltIndex) return { promoted: false, newBeltIndex: currentBeltIndex, levelsAdvanced: 0 };
+    return { promoted: true, newBeltIndex: t, levelsAdvanced: t - currentBeltIndex };
+  }
   if (result !== "S" && result !== "E") return { promoted: false, newBeltIndex: currentBeltIndex, levelsAdvanced: 0 };
   // Student must be testing at a higher level (higher index = higher kyu rank number)
   const levelsAdvanced = examBeltIndex - currentBeltIndex;
@@ -415,7 +427,7 @@ function calcPromotion(currentBeltIndex, examBeltIndex, result) {
 // A passing result is valid when it promotes, or when a member re-tests the rank they already hold
 // and earns E (an upgrade from S to E at the same level). S is never valid on a same-rank re-test.
 function canPassExam(from, tested, letter) {
-  if (!isKyuRank(tested)) return false;
+  if (!isKyuRank(tested)) return calcPromotion(from, tested, letter).promoted;
   if (calcPromotion(from, tested, letter).promoted) return true;
   return tested === from && letter === "E";
 }
@@ -443,6 +455,8 @@ function findBeltInText(str) {
   if (direct != null) return direct;
   const k = s.match(/(\d+)\s*(?:st|nd|rd|th)?\s*kyu/i);
   if (k) { const i = BELT_CODES.indexOf(k[1]); return i >= 0 && isKyuRank(i) ? i : null; }
+  if (/\bshodan\b|\b1st\s*dan\b/i.test(s)) return 9;
+  if (/\bnidan\b|\b2nd\s*dan\b/i.test(s)) return 10;
   return /white/i.test(s) ? 0 : null;
 }
 
@@ -472,10 +486,12 @@ function examOutcome(p, student, examDate) {
   const tested = p?.examBeltIndex == null ? null : Number(p.examBeltIndex);
   const hasResult = !!p?.result && tested != null;
   const passed = hasResult && p.passed !== false && canPassExam(fromIdx, tested, p.result);
-  const resultIdx = passed ? tested : fromIdx;
+  const dan = tested != null && !isKyuRank(tested);
+  const award = dan && hasResult && !passed ? danAward(fromIdx, tested, p.awarded) : null;
+  const resultIdx = passed ? tested : award ?? fromIdx;
   const currentCode = currentExamCode(student, fromIdx, examDate);
-  return { fromIdx, tested, hasResult, passed, resultIdx, currentCode,
-           resultCode: hasResult ? getRankCode(resultIdx, p.result) : currentCode };
+  return { fromIdx, tested, hasResult, passed, resultIdx, currentCode, dan,
+           resultCode: !hasResult ? currentCode : dan ? (passed || award != null ? getRankCode(resultIdx, "S") : currentCode) : getRankCode(resultIdx, p.result) };
 }
 
 // "S" | "E" | code such as "S7" → { letter, num } (num null for a bare letter)
@@ -519,27 +535,36 @@ function importRankExamRows(rows, members, existing, dojoSettings) {
     if (!student) { rep.notFound.push(nameVal || emailVal); return; }
 
     const from = student.beltIndex || 0;
-    if (!isKyuRank(from)) { rep.errors.push(`${student.name}: black belts are not tested with S/E codes`); return; }
+    if (from > 9) { rep.errors.push(`${student.name}: only Kyu ranks and Shodan holders can be added to a rank exam`); return; }
     const prev = participants[student.id];
     if (prev?.processed) { rep.skippedProcessed.push(student.name); return; }
 
     // Level tested: Cost text > current_rank column (older format) > the level in the result code > next belt
     const cost = parseExamCost(row.cost);
     const res = (row.result || row.resultrank || "").trim() ? parseExamResult(row.result || row.resultrank) : null;
-    if ((row.result || row.resultrank || "").trim() && !res) { rep.errors.push(`${student.name}: result must be S, E or a code like S7 — got "${row.result || row.resultrank}"`); return; }
     let tested = findBeltInText(cost.level);
     if (tested == null) tested = findBeltInText(row.current_rank || row.currentrank || row.rank);
     if (tested == null && res?.num) { const i = BELT_CODES.indexOf(res.num); if (i > from && isKyuRank(i)) tested = i; }
     let defaulted = false;
     if (tested == null) {
-      if (from >= 8) { rep.errors.push(`${student.name}: 1st Kyu tests for Shodan — no S/E code applies`); return; }
-      tested = from + 1; defaulted = true;
+      tested = from + 1; defaulted = true;   // 1st Kyu → Shodan, Shodan → Nidan
     }
-    if (!isKyuRank(tested)) { rep.errors.push(`${student.name}: rank exams with S/E codes are for Kyu levels only`); return; }
+    if (!isExamLevel(tested)) { rep.errors.push(`${student.name}: rank exams cover 8th Kyu through Nidan`); return; }
+    if (!isKyuRank(tested) && !danExamEligible(from, tested)) { rep.errors.push(`${student.name}: ${BELT_LEVELS[tested].kyu} exam is for ${tested === 9 ? "2nd Kyu and 1st Kyu" : "Shodan"} members (this member is ${BELT_LEVELS[from].kyu})`); return; }
     if (defaulted) rep.notes.push(`${student.name}: no level on the form — set to ${BELT_LEVELS[tested].kyu}`);
 
+    if (isKyuRank(tested) && (row.result || row.resultrank || "").trim() && !res) { rep.errors.push(`${student.name}: result must be S, E or a code like S7 — got "${row.result || row.resultrank}"`); return; }
     let passed = null;
-    if (res?.num) {
+    let danRes = null, danAwarded = null;
+    if (!isKyuRank(tested)) {   // Shodan / Nidan: Pass or Not passed (also accepts the new rank name, or S1 from below 1st Kyu)
+      const txt = String(row.result || row.resultrank || "").trim().toLowerCase();
+      if (txt) {
+        if (tested === 9 && from === 7 && txt === "s1") { danRes = false; danAwarded = 8; }   // 2nd Kyu not passing Shodan but awarded 1st Kyu
+        else if (/^(not\s*pass(ed)?|fail(ed)?|no|n)$/.test(txt) || txt === (BELT_CODES[from] || "").toLowerCase() || (res && res.num && BELT_CODES.indexOf(res.num) === from)) danRes = false;
+        else if (/^(pass(ed)?|p|yes|y)$/.test(txt) || txt === BELT_LEVELS[tested].kyu.toLowerCase()) danRes = true;
+        else { rep.errors.push(`${student.name}: result for a ${BELT_LEVELS[tested].kyu} exam must be Pass or Not passed — got "${row.result || row.resultrank}"`); return; }
+      }
+    } else if (res?.num) {
       const i = BELT_CODES.indexOf(res.num);
       if (i === tested) passed = true;
       else if (i === from) passed = false;
@@ -558,8 +583,9 @@ function importRankExamRows(rows, members, existing, dojoSettings) {
     participants[student.id] = {
       ...(prev || {}), attended: true, examBeltIndex: tested, examFee: fee,
       examFeePaid: paid || !!prev?.examFeePaid,
-      result: res ? res.letter : (prev?.result ?? null),
-      passed: res ? passed : (prev?.passed ?? null),
+      result: !isKyuRank(tested) ? (danRes == null ? (prev?.result ?? null) : "S") : res ? res.letter : (prev?.result ?? null),
+      passed: !isKyuRank(tested) ? (danRes == null ? (prev?.passed ?? null) : danRes) : res ? passed : (prev?.passed ?? null),
+      awarded: !isKyuRank(tested) && danRes != null ? danAwarded : (isKyuRank(tested) ? null : (prev?.awarded ?? null)),
     };
     prev ? rep.updated++ : rep.added++;
   });
@@ -638,11 +664,14 @@ async function processRankExam(db, student, examBeltIndex, result, examDate, set
       return { skipped: true, mergedStudent: current };            // already recorded for this event
     }
     const calc = calcPromotion(current.beltIndex||0, examBeltIndex, result);
+    const award = !isKyuRank(examBeltIndex) && opts.passed === false ? danAward(current.beltIndex||0, examBeltIndex, opts.awarded) : null;   // 2nd Kyu not passing Shodan but earning 1st Kyu
     const gradeUp = opts.passed !== false && !calc.promoted && examBeltIndex === (current.beltIndex||0) && result === "E";
-    const promoted = opts.passed === false ? false : calc.promoted;
-    const newBeltIndex = promoted ? calc.newBeltIndex : (current.beltIndex||0);
-    const levelsAdvanced = promoted ? calc.levelsAdvanced : 0;
-    const code = opts.passed === false ? getRankCode(current.beltIndex||0, result) : getRankCode(examBeltIndex, result);
+    const promoted = award != null ? true : opts.passed === false ? false : calc.promoted;
+    const newBeltIndex = award != null ? award : promoted ? calc.newBeltIndex : (current.beltIndex||0);
+    const levelsAdvanced = award != null ? award - (current.beltIndex||0) : promoted ? calc.levelsAdvanced : 0;
+    const code = !isKyuRank(examBeltIndex)
+      ? (promoted ? getRankCode(newBeltIndex, "S") : currentExamCode(current, current.beltIndex||0, examDate))   // Dan exam: Shodan / Nidan, S1 from below 1st Kyu, or unchanged
+      : opts.passed === false ? getRankCode(current.beltIndex||0, result) : getRankCode(examBeltIndex, result);
     const examEntry = {
       date: examDate,
       code,
@@ -665,7 +694,7 @@ async function processRankExam(db, student, examBeltIndex, result, examDate, set
     } else if (gradeUp) {
       mergedStudent = { ...current, rankHistory: [...(current.rankHistory||[]), examEntry] };   // S → E at the same rank: no belt change, no extra hours
     } else {
-      const extraHours = BELT_LEVELS[examBeltIndex]?.hoursRequired || 0;
+      const extraHours = BELT_LEVELS[examTarget(current.beltIndex||0, examBeltIndex)]?.hoursRequired || 0;
       updates.extraHoursRequired = increment(extraHours);
       mergedStudent = { ...current, extraHoursRequired: (current.extraHoursRequired||0) + extraHours, rankHistory: [...(current.rankHistory||[]), examEntry] };
     }
@@ -1920,6 +1949,11 @@ function RankExamRoster({ participants, setParticipants, students, examDate, doj
     const same = p.result===letter && (p.passed===false) === !pass;
     upd(uid, same ? { result:null, passed:null } : { result:letter, passed:pass });
   };
+  const pickDan = (uid, p, kind) => {   // Dan exam: pass / not passed & stay / not passed but awarded 1st Kyu (from 2nd Kyu)
+    const patch = kind === "pass" ? { result:"S", passed:true, awarded:null } : kind === "stay" ? { result:"S", passed:false, awarded:null } : { result:"S", passed:false, awarded:8 };
+    const same = p.result === "S" && (!!p.passed) === !!patch.passed && (p.awarded ?? null) === patch.awarded;
+    upd(uid, same ? { result:null, passed:null, awarded:null } : patch);
+  };
   const chip = (on, ok, tone, label, onClick) => (
     <button key={label} disabled={!ok} onClick={onClick}
       style={{background:on?(tone==="pass"?"rgba(74,222,128,0.25)":"rgba(248,113,113,0.25)"):"rgba(255,255,255,0.05)",
@@ -1969,11 +2003,26 @@ function RankExamRoster({ participants, setParticipants, students, examDate, doj
             </div>
 
             <select value={T ?? ""} disabled={locked} aria-label="Level being tested"
-              onChange={e=>{ const i=Number(e.target.value); upd(uid,{examBeltIndex:i,result:null,passed:null,examFee:getExamFee(dojoSettings,i)}); }}
+              onChange={e=>{ const i=Number(e.target.value); upd(uid,{examBeltIndex:i,result:null,passed:null,awarded:null,examFee:getExamFee(dojoSettings,i)}); }}
               style={{width:"100%",background:"#1a1a2e",border:"1px solid rgba(255,255,255,0.15)",borderRadius:8,padding:"8px 10px",color:"#fff",fontSize:13,fontFamily:"inherit",margin:"8px 0",boxSizing:"border-box",opacity:locked?0.6:1}}>
-              {BELT_LEVELS.map((b,i)=> i>=1 && isKyuRank(i) ? <option key={i} value={i}>Testing {b.kyu} — {b.name}</option> : null)}
+              {BELT_LEVELS.map((b,i)=> isExamLevel(i) ? <option key={i} value={i}>Testing {b.kyu} — {b.name}</option> : null)}
             </select>
 
+            {o.dan ? (
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,opacity:locked?0.75:1,pointerEvents:locked?"none":"auto"}}>
+              <div>
+                <div style={{fontSize:11,color:"#4ade80",fontWeight:700,marginBottom:4}}>{danExamEligible(F,T) ? `Pass → ${BELT_LEVELS[T]?.name}` : "Not eligible for this exam"}</div>
+                {chip(sel("S",true),canS,"pass","✓ Pass",()=>pickDan(uid,p,"pass"))}
+              </div>
+              <div>
+                <div style={{fontSize:11,color:"#f87171",fontWeight:700,marginBottom:4}}>Not passed</div>
+                <div style={{display:"grid",gridTemplateColumns:danAward(F,T,8)?"1fr 1fr":"1fr",gap:6}}>
+                  {chip(p.result==="S"&&!o.passed&&o.resultIdx===F,true,"fail",`Stay ${o.currentCode}`,()=>pickDan(uid,p,"stay"))}
+                  {danAward(F,T,8)!=null && chip(p.result==="S"&&!o.passed&&o.resultIdx===8,true,"fail","S1 → 1st Kyu",()=>pickDan(uid,p,"s1"))}
+                </div>
+              </div>
+            </div>
+            ) : (
             <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,opacity:locked?0.75:1,pointerEvents:locked?"none":"auto"}}>
               <div>
                 <div style={{fontSize:11,color:"#4ade80",fontWeight:700,marginBottom:4}}>Pass → {BELT_LEVELS[T]?.name}</div>
@@ -1990,9 +2039,11 @@ function RankExamRoster({ participants, setParticipants, students, examDate, doj
                 </div>
               </div>
             </div>
+            )}
             <div style={{fontSize:12,marginTop:6,color:!p.result?"#bbb":o.passed?"#4ade80":"#f87171"}}>
               {!p.result ? "No result yet" : o.passed
-                ? (T===F ? `${locked?"✅ Applied":"Will record"}: ${o.resultCode} — stays ${BELT_LEVELS[T]?.name}, no extra hours` : `${locked?"✅ Applied":"Will promote"}: ${o.resultCode} → ${BELT_LEVELS[T]?.name}${T-F>1?` (+${T-F} levels)`:""}`)
+                ? (T===F ? `${locked?"✅ Applied":"Will record"}: ${o.resultCode} — stays ${BELT_LEVELS[T]?.name}, no extra hours` : `${locked?"✅ Applied":"Will promote"}: ${o.resultCode} → ${BELT_LEVELS[o.resultIdx]?.name}${o.resultIdx-F>1?` (+${o.resultIdx-F} levels)`:""}`)
+                : o.resultIdx !== F ? `${locked?"✅ Applied":"Will promote"}: ${o.resultCode} → ${BELT_LEVELS[o.resultIdx]?.name} (not passing ${BELT_LEVELS[T]?.kyu})`
                 : `${locked?"Recorded":"Will record"}: ${o.resultCode} — stays ${BELT_LEVELS[F]?.name}, +${BELT_LEVELS[T]?.hoursRequired||0}h before next test`}
               {locked && " 🔒"}
             </div>
@@ -2046,7 +2097,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
       // Results are entered afterwards on the roster; start with the next belt up and the scheduled fee
       const s = students.find(st=>st.id===indivId);
       const rec = newExamParticipant(s);
-      if (!rec) { showToast("Rank exams with S/E codes are for Kyu ranks only","error"); return; }
+      if (!rec) { showToast("Only Kyu ranks and Shodan holders can be added to a rank exam","error"); return; }
       setParticipants(prev => ({ ...prev, [indivId]: rec }));
     } else {
       // Store placements array; also keep first placement flat for backward compat
@@ -2068,12 +2119,12 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
 
   // New rank-exam participant: tests the next belt up, fee from the schedule, no result yet
   const newExamParticipant = s => {
-    if (!s || !isKyuRank(s.beltIndex||0) || (s.beltIndex||0) >= 8) return null;
-    const tested = (s.beltIndex||0) + 1;
+    if (!s || (s.beltIndex||0) > 9) return null;          // Kyu, plus Shodan (tests Nidan); other black belts are not tested here
+    const tested = (s.beltIndex||0) + 1;                   // 1st Kyu → Shodan, Shodan → Nidan
     return { attended: true, examBeltIndex: tested, result: null, passed: null, examFee: getExamFee(dojoSettings, tested), examFeePaid: false };
   };
   const addAllExamStudents = () => {
-    const todo = students.filter(s => s.isActive!==false && !participants[s.id]?.attended && newExamParticipant(s));
+    const todo = students.filter(s => s.isActive!==false && (s.beltIndex||0) < 8 && !participants[s.id]?.attended && newExamParticipant(s));
     if (!todo.length) { showToast("No more active Kyu students to add","error"); return; }
     if (!window.confirm(`Add ${todo.length} active Kyu student${todo.length!==1?"s":""} to this exam? You can remove anyone afterwards.`)) return;
     setParticipants(prev => { const n={...prev}; todo.forEach(s=>{ n[s.id]=newExamParticipant(s); }); return n; });
@@ -2134,7 +2185,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
           if (!student) continue;
           try {
             await processRankExam(db, student, Number(p.examBeltIndex), p.result, form.date, setStudents, null,
-              { passed: p.passed === false ? false : undefined, eventId: evId });
+              { passed: p.passed === false ? false : undefined, awarded: p.awarded ?? undefined, eventId: evId });
             next[uid] = { ...p, processed: true, fromBeltIndex: student.beltIndex||0 };
             done++;
           } catch(e) { failed.push(student.name); }
@@ -4049,7 +4100,7 @@ function FeeScheduleEditor({ dojoSettings, setDojoSettings, db, showToast, canEd
       {/* Rank exam fees, by the belt level being tested */}
       <div style={{borderTop:"1px solid rgba(255,255,255,0.08)",paddingTop:10,marginTop:10}}>
         <div style={{fontSize:11,color:"#C8A04A",fontWeight:700,marginBottom:6}}>Rank Exam Fee (by level tested)</div>
-        {BELT_LEVELS.map((b,i)=> i>=1 && isKyuRank(i) ? (
+        {BELT_LEVELS.map((b,i)=> isExamLevel(i) ? (
           <div key={i} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"3px 0"}}>
             <span style={{fontSize:12,color:"#ddd"}}>{b.kyu} — {b.name}</span>
             {editing
