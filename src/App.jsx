@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.19.03";
+const APP_VERSION = "2.19.04";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1077,7 +1077,7 @@ function KarateAppInner() {
       : [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}];
 
   const needsContact = dataLoaded && (!String(profile.phone||"").trim() || !String(profile.dob||"").trim());
-  const shared = { openMember, focusId, clearFocus: ()=>setFocusId(null), profile, trainingDays, setTrainingDays, events, setEvents, students, setStudents, showToast, db, auth, secondaryAuth, isInstructor, isManager, isStaff, loadData, dojoSettings, setDojoSettings };
+  const shared = { goCheckIn: ()=>setView("checkin"), openMember, focusId, clearFocus: ()=>setFocusId(null), profile, trainingDays, setTrainingDays, events, setEvents, students, setStudents, showToast, db, auth, secondaryAuth, isInstructor, isManager, isStaff, loadData, dojoSettings, setDojoSettings };
 
   return (
     <div style={{minHeight:"100vh",background:"linear-gradient(160deg,#0a0a1a 0%,#12122a 50%,#0d0d20 100%)",color:"#fff",fontFamily:"'Segoe UI',system-ui,sans-serif",display:"flex",flexDirection:"column",maxWidth:480,margin:"0 auto"}}>
@@ -1405,7 +1405,7 @@ function CalendarCard({ dojoSettings, setDojoSettings, isInstructor, db, showToa
 }
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────
-function DashboardView({ profile, trainingDays, events, students, isInstructor, dojoSettings, openMember, db, showToast, setDojoSettings }) {
+function DashboardView({ profile, trainingDays, events, students, isInstructor, dojoSettings, openMember, db, showToast, setDojoSettings, goCheckIn }) {
   const stats = calcStats(profile.id, trainingDays, events, profile.trainingResetDate);
   const beltInfo = getBeltProgress(profile.beltIndex||0, profile.joinDate, profile.beltAchievedDate, stats, profile);
   const today = getLocalToday();
@@ -1460,13 +1460,15 @@ function DashboardView({ profile, trainingDays, events, students, isInstructor, 
         ))}
       </div>
 
-      {/* Today */}
-      <Card style={{marginBottom:14}}>
-        <div style={{fontSize:12,color:"#ccc",marginBottom:6}}>📅 Today — {today}</div>
+      {/* Today — tap to open Check-In */}
+      <div role="button" tabIndex={0} aria-label="Open Check-In" onClick={goCheckIn} onKeyDown={e=>{ if (e.key==="Enter"||e.key===" ") { e.preventDefault(); goCheckIn(); } }} style={{cursor:"pointer",marginBottom:14}}>
+      <Card style={{marginBottom:0}}>
+        <div style={{fontSize:12,color:"#ccc",marginBottom:6,display:"flex",justifyContent:"space-between"}}><span>📅 Today — {today}</span><span style={{color:"#C8A04A"}}>Check-In ›</span></div>
         {todaySession
           ?<div><span style={{color:"#4ade80",fontWeight:700}}>✅ Session active</span><span style={{fontSize:12,color:"#ddd",marginLeft:8}}>{todaySession.attendees?.length||0} checked in</span></div>
           :<div style={{color:"#bbb",fontSize:13}}>No session recorded yet.</div>}
       </Card>
+      </div>
 
       {/* Club calendar */}
       <CalendarCard dojoSettings={dojoSettings} setDojoSettings={setDojoSettings} isInstructor={isInstructor} db={db} showToast={showToast} />
