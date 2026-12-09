@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.19.07";
+const APP_VERSION = "2.19.08";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -2000,12 +2000,14 @@ Traditional Karatedo Academy at UMN`);
 // Pass = S7/E7 (rank becomes the level tested), not passing = S8/E8 (rank unchanged).
 function RankExamRoster({ participants, setParticipants, students, examDate, dojoSettings, onRemove, onExport }) {
   const [sortBy, setSortBy] = useState("first");
+  const [sortDir, setSortDir] = useState("asc"); // asc | desc — tap the active sort again to flip
   const rows = Object.entries(participants).filter(([,p])=>p.attended).map(([uid,p])=>{
     const s = students.find(st=>st.id===uid);
     return { uid, p, s, o: examOutcome(p, s, examDate) };
   });
   const part = n => { const w=(n||"").trim().split(/\s+/); return sortBy==="last" ? (w[w.length-1]||"") : (w[0]||""); };
-  rows.sort((a,b)=>(sortBy==="rank" ? (a.o.fromIdx-b.o.fromIdx) : 0) || part(a.s?.name).localeCompare(part(b.s?.name)) || (a.s?.name||"").localeCompare(b.s?.name||""));
+  const dm = sortDir==="desc" ? -1 : 1;
+  rows.sort((a,b)=> dm * ((sortBy==="rank" ? (a.o.fromIdx-b.o.fromIdx) : 0) || part(a.s?.name).localeCompare(part(b.s?.name)) || (a.s?.name||"").localeCompare(b.s?.name||"")));
 
   const upd = (uid, patch) => setParticipants(prev => ({ ...prev, [uid]: { ...prev[uid], ...patch } }));
   const feeOf = p => p.examFee != null ? Number(p.examFee) : getExamFee(dojoSettings, p.examBeltIndex);
@@ -2041,11 +2043,11 @@ function RankExamRoster({ participants, setParticipants, students, examDate, doj
             Results {nDone}/{rows.length} · Paid {nPaid}/{rows.length} · <span style={{color:"#4ade80"}}>${collected}</span> of ${due} collected
           </div>
         </div>
-        <Btn variant="ghost" onClick={()=>onExport({ by: sortBy, dir: "asc" })} style={{fontSize:11,padding:"6px 10px",flexShrink:0}}>⬇ Export CSV</Btn>
+        <Btn variant="ghost" onClick={()=>onExport({ by: sortBy, dir: sortDir })} style={{fontSize:11,padding:"6px 10px",flexShrink:0}}>⬇ Export CSV</Btn>
       </div>
       <div style={{display:"flex",gap:6,marginBottom:6}}>
         {[["first","First name"],["last","Last name"],["rank","Rank"]].map(([k,l])=>(
-          <button key={k} onClick={()=>setSortBy(k)} style={{flex:1,background:sortBy===k?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.05)",border:sortBy===k?"1px solid rgba(200,160,74,0.5)":"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:sortBy===k?"#C8A04A":"#ccc",padding:"5px",cursor:"pointer",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>{l}</button>
+          <button key={k} onClick={()=>{ if(sortBy===k) setSortDir(d=>d==="asc"?"desc":"asc"); else { setSortBy(k); setSortDir("asc"); } }} style={{flex:1,background:sortBy===k?"rgba(200,160,74,0.2)":"rgba(255,255,255,0.05)",border:sortBy===k?"1px solid rgba(200,160,74,0.5)":"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:sortBy===k?"#C8A04A":"#ccc",padding:"5px",cursor:"pointer",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>{l}{sortBy===k?(sortDir==="asc"?" ↑":" ↓"):""}</button>
         ))}
         <button onClick={markAllPaid} disabled={nPaid===rows.length} style={{flex:1,background:"rgba(255,255,255,0.05)",border:"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:"#ccc",padding:"5px",cursor:nPaid===rows.length?"not-allowed":"pointer",opacity:nPaid===rows.length?0.5:1,fontSize:11,fontWeight:700,fontFamily:"inherit"}}>✓ All paid</button>
       </div>
