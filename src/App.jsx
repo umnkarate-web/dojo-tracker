@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.19.09";
+const APP_VERSION = "2.21.00";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1272,6 +1272,10 @@ function cleanLinkList(list) {   // https only, trimmed labels, max 20
     .filter(x => { if (!x.label) return false; try { return new URL(x.url).protocol === "https:"; } catch { return false; } })
     .slice(0, 20);
 }
+// Event registration link: https only (blocks javascript:/data: URLs); returns "" when empty/invalid
+function cleanRegUrl(u) {
+  try { const x = new URL(String(u||"").trim()); return x.protocol === "https:" ? x.href : ""; } catch { return ""; }
+}
 function LinkListCard({ title, field, kind, items, isInstructor, db, dojoSettings, setDojoSettings, showToast }) {
   const [editing, setEditing] = useState(false);
   const [list, setList] = useState([]);
@@ -1797,7 +1801,7 @@ function TrainingDaysView({ trainingDays, setTrainingDays, students, profile, is
 }
 
 // ─── Events ───────────────────────────────────────────────────────────────────
-function EventsView({ events, setEvents, students, setStudents, profile, isInstructor, showToast, db, dojoSettings, openMember }) {
+function EventsView({ events, setEvents, students, setStudents, profile, isInstructor, isManager, showToast, db, dojoSettings, openMember }) {
   const [subview,   setSubview]   = useState("list"); // list | add
   const [editingEv, setEditingEv] = useState(null);
   const [sortBy,    setSortBy]    = useState("first"); // first | last | rank
@@ -1864,7 +1868,7 @@ Traditional Karatedo Academy at UMN`);
     <div>
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
         <h2 style={{margin:0,fontSize:22,fontWeight:800}}>Events</h2>
-        {isInstructor && <Btn onClick={()=>setSubview("add")}>+ Add Event</Btn>}
+        {(isInstructor || isManager) && <Btn onClick={()=>setSubview("add")}>+ Add Event</Btn>}
       </div>
       {/* Participant sort controls */}
       <div style={{display:"flex",gap:6,marginBottom:14}}>
@@ -1879,6 +1883,7 @@ Traditional Karatedo Academy at UMN`);
         const myStatus = ev.participants?.[profile.id];
         const myPts = myStatus?.attended ? (parseFloat(myStatus.hoursAttended||ev.hours||0) + getParticipantPtBonus(myStatus, ev.isCompetition)) : 0;
         const isFuture = ev.date >= today;
+        const isPast = d => d < today;
         // Nothing to collapse for an instructor on an event with no attendees
         const hasDetail = isInstructor ? count > 0 : true;
         const open = isOpen(ev.id);
@@ -1911,12 +1916,13 @@ Traditional Karatedo Academy at UMN`);
               </div>
               <div style={{textAlign:"right"}}>
                 <div style={{fontSize:12,color:"#ddd"}}>{ev.type==="rankExam" ? examCountLabel(ev.participants) : `${count} attended`}</div>
-                {isInstructor && (
+                {/* Instructors manage every event; managers only non-exam events (rank exams stay instructor-only) */}
+                {(isInstructor || (isManager && ev.type!=="rankExam")) && (
                   <div style={{display:"flex",gap:4,marginTop:6,justifyContent:"flex-end"}}>
                     {isFuture && (
                       <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>sendEventNotification(ev)}>📧 Notify</Btn>
                     )}
-                    {ev.type==="rankExam" && count>0 && (
+                    {isInstructor && ev.type==="rankExam" && count>0 && (
                       <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>downloadRankExamCSV(ev, students, showToast, { by: sortBy, dir: sortDir })}>⬇ CSV</Btn>
                     )}
                     <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>{ setEditingEv(ev); setSubview("add"); }}>Edit</Btn>
@@ -1925,6 +1931,12 @@ Traditional Karatedo Academy at UMN`);
                 )}
               </div>
             </div>
+            {cleanRegUrl(ev.registrationUrl) && !isPast(ev.date) && (
+              <a href={cleanRegUrl(ev.registrationUrl)} target="_blank" rel="noopener noreferrer"
+                 style={{display:"block",textAlign:"center",marginTop:10,background:"rgba(200,160,74,0.18)",border:"1px solid rgba(200,160,74,0.6)",borderRadius:10,color:"#C8A04A",padding:"9px 12px",fontSize:13,fontWeight:800,textDecoration:"none"}}>
+                📝 {String(ev.registrationLabel||"Register").slice(0,40)} ↗
+              </a>
+            )}
             {open && (<>
             {!isInstructor && myStatus?.attended && (
               <div style={{background:"rgba(200,160,74,0.1)",border:"1px solid rgba(200,160,74,0.2)",borderRadius:8,padding:"8px 12px",marginTop:8}}>
@@ -1992,6 +2004,7 @@ Traditional Karatedo Academy at UMN`);
       db={db}
       showToast={showToast}
       dojoSettings={dojoSettings}
+      canExam={!!isInstructor}
       onSave={ev => {
         if (editingEv) { setEvents(prev=>prev.map(e=>e.id===ev.id?ev:e)); }
         else { setEvents(prev=>[ev,...prev]); }
@@ -2133,7 +2146,7 @@ function RankExamRoster({ participants, setParticipants, students, examDate, doj
   );
 }
 
-function AddEventView({ existingEvent, students, setStudents, db, showToast, onSave, onCancel, dojoSettings }) {
+function AddEventView({ existingEvent, students, setStudents, db, showToast, onSave, onCancel, dojoSettings, canExam = true }) {
   const isEdit = !!existingEvent;
   // One id for the whole editing session, so a retried save can never create or re-process a second copy
   const [evId] = useState(() => existingEvent?.id || `ev_${Date.now()}`);
@@ -2145,6 +2158,8 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
     hours: existingEvent?.hours || "",
     isCompetition: existingEvent?.isCompetition || false,
     type: existingEvent?.type || "regular", // regular | rankExam
+    regLabel: existingEvent?.registrationLabel || "",
+    regUrl: existingEvent?.registrationUrl || "",
   });
   // Rank exams saved before v2.11 were promoted when saved, so their results count as processed.
   const [participants, setParticipants] = useState(() => {
@@ -2250,6 +2265,9 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
   const handleSave = async () => {
     if (!form.name.trim()||!form.date) { showToast("Name and date required","error"); return; }
     if (form.type==="regular"&&!form.hours) { showToast("Hours required for regular events","error"); return; }
+    if (form.type==="rankExam" && !canExam) { showToast("Only instructors can manage rank examinations","error"); return; }
+    const regUrl = form.regUrl.trim() ? cleanRegUrl(form.regUrl) : "";
+    if (form.regUrl.trim() && !regUrl) { showToast("Registration link must be a valid https:// address","error"); return; }
     setBusy(true);
     try {
       let toSave = participants;
@@ -2278,7 +2296,10 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
       const clean = JSON.parse(JSON.stringify(toSave));
       const evData = { name:form.name.trim(), date:form.date, type:form.type, hours:parseFloat(form.hours)||0, isCompetition:form.isCompetition, participants:clean, updatedAt:serverTimestamp() };
       if (!existingEvent) evData.createdAt = serverTimestamp();
-      await setDoc(doc(db,"events",evId), evData, {merge:true});
+      // Registration button: stored only when a valid link is given; cleared (field removed) when emptied
+      const regFields = regUrl ? { registrationUrl: regUrl, registrationLabel: form.regLabel.trim().slice(0,40) || "Register" } : {};
+      await setDoc(doc(db,"events",evId), regUrl ? { ...evData, ...regFields } : { ...evData, registrationUrl: deleteField(), registrationLabel: deleteField() }, {merge:true});
+      Object.assign(evData, regFields);
       if (form.type==="rankExam") {
         const pending = Object.values(clean).filter(p=>p.attended && !p.result).length;
         showToast(failed.length
@@ -2311,8 +2332,8 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
 
       {step===1 && (
         <Card>
-          {/* Event Type */}
-          <div style={{marginBottom:14}}>
+          {/* Event Type — managers cannot create rank examinations */}
+          {canExam && <div style={{marginBottom:14}}>
             <label style={{display:"block",fontSize:12,color:"#C8A04A",marginBottom:6,fontWeight:600,letterSpacing:"0.08em",textTransform:"uppercase"}}>Event Type</label>
             <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
               {[["regular","🏆 Regular Event"],["rankExam","🥋 Rank Examination"]].map(([val,label])=>(
@@ -2321,7 +2342,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
                 </div>
               ))}
             </div>
-          </div>
+          </div>}
 
           <FInput label="Event Name" value={form.name} onChange={e=>setForm(f=>({...f,name:e.target.value}))} placeholder={form.type==="rankExam"?"e.g. Spring 2025 Rank Examination":"e.g. Fall Shiai Tournament"} />
           <FInput label="Event Date" type="date" value={form.date} onChange={e=>setForm(f=>({...f,date:e.target.value}))} />
@@ -2351,7 +2372,16 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
             </InfoBox>
           )}
 
-          <Btn onClick={()=>{ if(!form.name.trim()||(form.type==="regular"&&!form.hours)){showToast("Name and hours required","error");return;} setStep(2); }} style={{width:"100%"}}>Next: Add Participants →</Btn>
+          <div style={{background:"rgba(255,255,255,0.04)",borderRadius:10,padding:12,marginBottom:14}}>
+            <div style={{color:"#C8A04A",fontWeight:700,fontSize:12,marginBottom:8,letterSpacing:"0.08em",textTransform:"uppercase"}}>📝 Registration button (optional)</div>
+            <FInput label="Button label" value={form.regLabel} onChange={e=>setForm(f=>({...f,regLabel:e.target.value}))} placeholder="Register (default)" maxLength={40} />
+            <FInput label="Registration link (https://…)" value={form.regUrl} onChange={e=>setForm(f=>({...f,regUrl:e.target.value}))} placeholder="https://forms.gle/…" />
+          </div>
+
+          <div style={{display:"flex",gap:8}}>
+            <Btn variant="ghost" disabled={busy} onClick={handleSave} style={{flex:1}}>{busy?"Saving…":"✓ Done (save)"}</Btn>
+            <Btn onClick={()=>{ if(!form.name.trim()||(form.type==="regular"&&!form.hours)){showToast("Name and hours required","error");return;} setStep(2); }} style={{flex:1}}>Next: Add Participants →</Btn>
+          </div>
         </Card>
       )}
 
