@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.19.08";
+const APP_VERSION = "2.19.09";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1807,10 +1807,16 @@ function EventsView({ events, setEvents, students, setStudents, profile, isInstr
   const [toggled,   setToggled]   = useState({});      // { [eventId]: true | false }
 
   // Sort a uid list by member name
-  const sortParticipants = (entries) => {
+  const sortParticipants = (entries, ev) => {
     const firstName = n => n?.trim().split(" ")[0] || "";
     const lastName  = n => n?.trim().split(" ").slice(-1)[0] || "";
-    const rankOf = uid => students.find(st => st.id === uid)?.beltIndex || 0;
+    // Rank exams sort by the RESULT rank (pending = lowest, so nobody's previous rank is revealed); others by current belt
+    const rankOf = uid => {
+      const st = students.find(x => x.id === uid);
+      if (ev?.type !== "rankExam") return st?.beltIndex || 0;
+      const o = examOutcome(ev.participants?.[uid], st, ev.date);
+      return o.hasResult ? o.resultIdx : -1;
+    };
     const dir = sortDir === "asc" ? 1 : -1;
     return [...entries].sort(([ua,, a], [ub,, b]) => {
       if (sortBy === "rank") return dir * (rankOf(ua) - rankOf(ub)) || lastName(a).localeCompare(lastName(b)) || firstName(a).localeCompare(firstName(b));
@@ -1938,7 +1944,8 @@ Traditional Karatedo Academy at UMN`);
                     .map(([uid,p])=>{
                       const s = students.find(st=>st.id===uid);
                       return [uid, p, s?.name||""];
-                    })
+                    }),
+                  ev
                 ).map(([uid,p])=>{
                   const s = students.find(st=>st.id===uid);
                   if (!s) return null;
