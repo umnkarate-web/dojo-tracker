@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.21.00";
+const APP_VERSION = "2.21.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -494,6 +494,23 @@ function examOutcome(p, student, examDate) {
            resultCode: !hasResult ? currentCode : dan ? (passed || award != null ? getRankCode(resultIdx, "S") : currentCode) : getRankCode(resultIdx, p.result) };
 }
 
+// Date text from a form/CSV → "YYYY-MM-DD" ("2025-09-14", "9/14/2025", "9/14/25"); null when blank or not a real date
+function normDateText(v) {
+  const t = String(v ?? "").trim(); if (!t) return null;
+  let y, m, d, x;
+  if ((x = t.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/))) { y = +x[1]; m = +x[2]; d = +x[3]; }
+  else if ((x = t.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})$/))) { m = +x[1]; d = +x[2]; y = +x[3] < 100 ? 2000 + +x[3] : +x[3]; }
+  else return null;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return `${y}-${String(m).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
+}
+// Date the member reached the rank they held going into the exam. After the exam is processed the
+// member's own date has moved on, so the value saved with the row is used (blank on older exams).
+function examLastRankDate(p, student) {
+  return p?.lastRankDate || (p?.processed ? "" : student?.beltAchievedDate || "");
+}
+
 // "S" | "E" | code such as "S7" → { letter, num } (num null for a bare letter)
 function parseExamResult(raw) {
   const m = String(raw || "").trim().toUpperCase().match(/^([SE])(\d+)?$/);
@@ -576,6 +593,9 @@ function importRankExamRows(rows, members, existing, dojoSettings) {
     const stated = findBeltInText(row.yourcurrentrank);
     if (stated != null && stated !== from) rep.notes.push(`${student.name}: form says ${BELT_LEVELS[stated].name}, member record says ${BELT_LEVELS[from].name}`);
 
+    const lrdRaw = row.lastrankachieved ?? row.last_rank_achieved ?? row.lastrankachieveddate ?? row.lastrankdate ?? row.rankdate;
+    const lrd = normDateText(lrdRaw);
+    if (String(lrdRaw ?? "").trim() && !lrd) rep.notes.push(`${student.name}: last rank achieved date "${lrdRaw}" not understood — ignored (use YYYY-MM-DD or M/D/YYYY)`);
     const legacyFee = parseFloat(row.total_fee || row.totalfee || row.fee) || null;
     const fee = cost.fee ?? legacyFee ?? getExamFee(dojoSettings, tested);
     const paidCol = row.paid !== undefined ? row.paid : row.examfeepaid;
@@ -583,6 +603,7 @@ function importRankExamRows(rows, members, existing, dojoSettings) {
     participants[student.id] = {
       ...(prev || {}), attended: true, examBeltIndex: tested, examFee: fee,
       examFeePaid: paid || !!prev?.examFeePaid,
+      lastRankDate: lrd || prev?.lastRankDate || null,
       result: !isKyuRank(tested) ? (danRes == null ? (prev?.result ?? null) : "S") : res ? res.letter : (prev?.result ?? null),
       passed: !isKyuRank(tested) ? (danRes == null ? (prev?.passed ?? null) : danRes) : res ? passed : (prev?.passed ?? null),
       awarded: !isKyuRank(tested) && danRes != null ? danAwarded : (isKyuRank(tested) ? null : (prev?.awarded ?? null)),
@@ -592,7 +613,7 @@ function importRankExamRows(rows, members, existing, dojoSettings) {
   return { participants, ...rep };
 }
 
-// "Name,Current Rank,Result Rank" — codes such as S8 → S7; no result yet = unchanged code
+// "Name,Current Rank,Last Rank Achieved,Result Rank" — codes such as S8 → S7; no result yet = unchanged code
 function rankExamCSVText(ev, students, sort = { by: "first", dir: "asc" }) {
   const esc = v => { const s = String(v ?? ""); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
   const rows = Object.entries(ev?.participants || {})
@@ -601,18 +622,18 @@ function rankExamCSVText(ev, students, sort = { by: "first", dir: "asc" }) {
       const s = students.find(st => st.id === uid);
       if (!s) return null;
       const o = examOutcome(p, s, ev.date);
-      return [s.name.replace(/\s+/g, " ").trim(), o.currentCode, o.resultCode, s.beltIndex || 0];
+      return [s.name.replace(/\s+/g, " ").trim(), o.currentCode, examLastRankDate(p, s), o.resultCode, s.beltIndex || 0];
     })
     .filter(Boolean)
     // Same order as the on-screen sort: first name, last name, or rank (lowest belt first when ascending)
     .sort((a, b) => {
       const last = n => n.split(" ").slice(-1)[0];
       const d = sort.dir === "desc" ? -1 : 1;
-      if (sort.by === "rank") return d * (a[3] - b[3]) || last(a[0]).localeCompare(last(b[0])) || a[0].localeCompare(b[0]);
+      if (sort.by === "rank") return d * (a[4] - b[4]) || last(a[0]).localeCompare(last(b[0])) || a[0].localeCompare(b[0]);
       return d * (sort.by === "last" ? last(a[0]).localeCompare(last(b[0])) || a[0].localeCompare(b[0]) : a[0].localeCompare(b[0]));
     })
-    .map(r => r.slice(0, 3));
-  return ["Name,Current Rank,Result Rank", ...rows.map(r => r.map(esc).join(","))].join("\n");
+    .map(r => r.slice(0, 4));
+  return ["Name,Current Rank,Last Rank Achieved,Result Rank", ...rows.map(r => r.map(esc).join(","))].join("\n");
 }
 function downloadRankExamCSV(ev, students, showToast, sort) {
   const csv = rankExamCSVText(ev, students, sort);
@@ -2084,6 +2105,7 @@ function RankExamRoster({ participants, setParticipants, students, examDate, doj
               <div style={{minWidth:0}}>
                 <div style={{fontSize:14,fontWeight:700}}>{s?.name||uid}</div>
                 <div style={{fontSize:12,color:"#ccc"}}>{locked?"Was":"Now"} <strong style={{color:"#C8A04A"}}>{o.currentCode}</strong> · {BELT_LEVELS[F]?.name}</div>
+                <div style={{fontSize:11,color:"#aaa"}}>Last rank achieved: {examLastRankDate(p,s) || "—"}</div>
               </div>
               <div style={{display:"flex",alignItems:"center",gap:10,flexShrink:0}}>
                 <label style={{display:"flex",alignItems:"center",gap:6,fontSize:13,fontWeight:700,color:p.examFeePaid?"#4ade80":"#ddd",cursor:"pointer"}}>
@@ -2283,7 +2305,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
           try {
             await processRankExam(db, student, Number(p.examBeltIndex), p.result, form.date, setStudents, null,
               { passed: p.passed === false ? false : undefined, awarded: p.awarded ?? undefined, eventId: evId });
-            next[uid] = { ...p, processed: true, fromBeltIndex: student.beltIndex||0 };
+            next[uid] = { ...p, processed: true, fromBeltIndex: student.beltIndex||0, lastRankDate: p.lastRankDate || student.beltAchievedDate || null };
             done++;
           } catch(e) { failed.push(student.name); }
         }
@@ -2450,7 +2472,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
               {form.type==="rankExam" ? (
                 <InfoBox type="info">
                   <strong>Sign-up sheet (Google Forms responses → File → Download → CSV):</strong><br/>
-                  <code style={{fontSize:11}}>First Name, Last Name, Your Current Rank, Email, Cost, Paid</code><br/><br/>
+                  <code style={{fontSize:11}}>First Name, Last Name, Your Current Rank, Email, Cost, Paid, Last Rank Achieved</code><br/><br/>
                   <strong>Cost:</strong> <code style={{fontSize:11}}>$20/Purple 4th kyu</code> — fee, then the level being tested. Blank = next belt up, fee from Settings<br/>
                   <strong>Paid:</strong> an amount above 0 (or yes) ticks the paid box; 0 or blank = unpaid<br/>
                   <strong>Student:</strong> matched by email, then by name. The member's own record decides their current rank.<br/><br/>
