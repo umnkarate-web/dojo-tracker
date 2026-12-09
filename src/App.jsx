@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.19.05";
+const APP_VERSION = "2.19.07";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -593,7 +593,7 @@ function importRankExamRows(rows, members, existing, dojoSettings) {
 }
 
 // "Name,Current Rank,Result Rank" — codes such as S8 → S7; no result yet = unchanged code
-function rankExamCSVText(ev, students) {
+function rankExamCSVText(ev, students, sort = { by: "first", dir: "asc" }) {
   const esc = v => { const s = String(v ?? ""); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
   const rows = Object.entries(ev?.participants || {})
     .filter(([, p]) => p.attended)
@@ -601,14 +601,21 @@ function rankExamCSVText(ev, students) {
       const s = students.find(st => st.id === uid);
       if (!s) return null;
       const o = examOutcome(p, s, ev.date);
-      return [s.name.replace(/\s+/g, " ").trim(), o.currentCode, o.resultCode];
+      return [s.name.replace(/\s+/g, " ").trim(), o.currentCode, o.resultCode, s.beltIndex || 0];
     })
     .filter(Boolean)
-    .sort((a, b) => a[0].localeCompare(b[0]));
+    // Same order as the on-screen sort: first name, last name, or rank (lowest belt first when ascending)
+    .sort((a, b) => {
+      const last = n => n.split(" ").slice(-1)[0];
+      const d = sort.dir === "desc" ? -1 : 1;
+      if (sort.by === "rank") return d * (a[3] - b[3]) || last(a[0]).localeCompare(last(b[0])) || a[0].localeCompare(b[0]);
+      return d * (sort.by === "last" ? last(a[0]).localeCompare(last(b[0])) || a[0].localeCompare(b[0]) : a[0].localeCompare(b[0]));
+    })
+    .map(r => r.slice(0, 3));
   return ["Name,Current Rank,Result Rank", ...rows.map(r => r.map(esc).join(","))].join("\n");
 }
-function downloadRankExamCSV(ev, students, showToast) {
-  const csv = rankExamCSVText(ev, students);
+function downloadRankExamCSV(ev, students, showToast, sort) {
+  const csv = rankExamCSVText(ev, students, sort);
   if (csv.split("\n").length < 2) { showToast?.("No students in this exam to export", "error"); return; }
   const slug = String(ev.name || "rank-exam").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
@@ -1025,6 +1032,7 @@ function KarateAppInner() {
   const [events, setEvents] = useState([]);
   const [students, setStudents] = useState([]);
   const [dojoSettings, setDojoSettings] = useState(null);
+  useEffect(() => { try { window.scrollTo(0, 0); document.documentElement.scrollTop = 0; document.body.scrollTop = 0; } catch { /* no DOM */ } }, [view]);   // every tab opens at the top
   const [focusId, setFocusId] = useState(null);   // member to open in the Students / Members tab
   const [dataLoaded, setDataLoaded] = useState(false);
 
@@ -1903,7 +1911,7 @@ Traditional Karatedo Academy at UMN`);
                       <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>sendEventNotification(ev)}>📧 Notify</Btn>
                     )}
                     {ev.type==="rankExam" && count>0 && (
-                      <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>downloadRankExamCSV(ev, students, showToast)}>⬇ CSV</Btn>
+                      <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>downloadRankExamCSV(ev, students, showToast, { by: sortBy, dir: sortDir })}>⬇ CSV</Btn>
                     )}
                     <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>{ setEditingEv(ev); setSubview("add"); }}>Edit</Btn>
                     <Btn variant="danger" style={{padding:"2px 8px",fontSize:10}} onClick={async()=>{ if(!window.confirm("Delete event?"))return; await deleteDoc(doc(db,"events",ev.id)); setEvents(prev=>prev.filter(e=>e.id!==ev.id)); showToast("Event deleted"); }}>Del</Btn>
@@ -2033,7 +2041,7 @@ function RankExamRoster({ participants, setParticipants, students, examDate, doj
             Results {nDone}/{rows.length} · Paid {nPaid}/{rows.length} · <span style={{color:"#4ade80"}}>${collected}</span> of ${due} collected
           </div>
         </div>
-        <Btn variant="ghost" onClick={onExport} style={{fontSize:11,padding:"6px 10px",flexShrink:0}}>⬇ Export CSV</Btn>
+        <Btn variant="ghost" onClick={()=>onExport({ by: sortBy, dir: "asc" })} style={{fontSize:11,padding:"6px 10px",flexShrink:0}}>⬇ Export CSV</Btn>
       </div>
       <div style={{display:"flex",gap:6,marginBottom:6}}>
         {[["first","First name"],["last","Last name"],["rank","Rank"]].map(([k,l])=>(
@@ -2475,7 +2483,7 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
           {form.type==="rankExam" && participantList.length > 0 && (
             <RankExamRoster participants={participants} setParticipants={setParticipants} students={students}
               examDate={form.date} dojoSettings={dojoSettings} onRemove={removeParticipant}
-              onExport={()=>downloadRankExamCSV({name:form.name,date:form.date,participants},students,showToast)} />
+              onExport={sort=>downloadRankExamCSV({name:form.name,date:form.date,participants},students,showToast,sort)} />
           )}
 
           {/* Participant list */}
@@ -2580,7 +2588,7 @@ function StudentsView({ students, setStudents, trainingDays, events, showToast, 
   const [studentSortDir, setStudentSortDir] = useState("asc"); // asc|desc
   const [search, setSearch] = useState("");
   const [activeCollapsed,   setActiveCollapsed]   = useState(false);
-  const [inactiveCollapsed, setInactiveCollapsed] = useState(false);
+  const [inactiveCollapsed, setInactiveCollapsed] = useState(true);   // inactive members start collapsed
   const emptyForm = {
     name:"", email:"", phone:"", dob:"",
     role:"student",                    // student | manager | instructor
@@ -3273,6 +3281,7 @@ function RankExamEntry({ student, db, showToast, setStudents, onBack }) {
 // ─── Members View (Manager role) ─────────────────────────────────────────────
 function MembersView({ profile, students, setStudents, showToast, db, secondaryAuth, dojoSettings, focusId, clearFocus, openMember }) {
   const [selected, setSelected] = useState(null);
+  const [inactiveCollapsed, setInactiveCollapsed] = useState(true);   // inactive members start collapsed
   const [editForm, setEditForm] = useState(null);
   useEffect(() => {   // a name tapped elsewhere in the app opens that member's info
     if (!focusId) return;
@@ -3451,7 +3460,13 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
       <div style={{fontSize:11,color:"#bbb",marginBottom:10}}>** Instructor &nbsp;· &nbsp;* Manager</div>
       {nonPayingSection}
       {active.length>0&&<><div style={{fontSize:11,color:"#4ade80",fontWeight:700,letterSpacing:"0.1em",textTransform:"uppercase",marginBottom:8}}>● Active ({active.length})</div>{active.map(renderCard)}</>}
-      {inactive.length>0&&<><div style={{fontSize:11,color:"#9ca3af",fontWeight:700,letterSpacing:"0.1em",textTransform:"uppercase",margin:"16px 0 8px"}}>○ Inactive ({inactive.length})</div>{inactive.map(renderCard)}</>}
+      {inactive.length>0&&<>
+        <div onClick={()=>setInactiveCollapsed(c=>!c)} style={{display:"flex",justifyContent:"space-between",alignItems:"center",cursor:"pointer",userSelect:"none",padding:"6px 0",margin:"10px 0 0",marginBottom:inactiveCollapsed?0:8}}>
+          <div style={{fontSize:11,color:"#9ca3af",fontWeight:700,letterSpacing:"0.1em",textTransform:"uppercase"}}>○ Inactive ({inactive.length})</div>
+          <span style={{color:"#9ca3af",fontSize:14,transition:"transform 0.2s",display:"inline-block",transform:inactiveCollapsed?"rotate(-90deg)":"rotate(0deg)"}}>⌄</span>
+        </div>
+        {!inactiveCollapsed && inactive.map(renderCard)}
+      </>}
       {students.length===0&&<div style={{color:"#bbb",textAlign:"center",marginTop:40}}>No members yet.</div>}
     </div>
   );
@@ -3619,7 +3634,7 @@ function ReportView({ students, trainingDays, events, dojoSettings, setStudents,
   const [selectMode,       setSelectMode]       = useState(false);
   const [selectedIds,      setSelectedIds]      = useState(new Set());
   const [activeCollapsed,  setActiveCollapsed]  = useState(false);
-  const [inactiveCollapsed,setInactiveCollapsed]= useState(false);
+  const [inactiveCollapsed,setInactiveCollapsed]= useState(true);   // inactive members start collapsed
 
   // ── Period selector (mirrors Dashboard) ────────────────────────────────────
   const defaultMode = (dojoSettings?.semesters?.length > 0) ? "semester"
