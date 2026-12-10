@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.22.00";
+const APP_VERSION = "2.22.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -3351,8 +3351,10 @@ const MAIL_SUBJECTS = ["Club merchandise", "Club meeting", "Club get-together"];
 const isMailable = e => /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(String(e || "").trim());
 function mailLink(kind, acct, addrs, subject, body) {
   const q = encodeURIComponent;
-  if (kind === "mailto") return `mailto:?bcc=${q(addrs.join(","))}&subject=${q(subject)}&body=${q(body)}`;
-  return `https://mail.google.com/mail/?view=cm&fs=1${acct ? `&authuser=${q(acct)}` : ""}&bcc=${q(addrs.join(","))}&su=${q(subject)}&body=${q(body)}`;
+  const mt = `mailto:?bcc=${q(addrs.join(","))}&subject=${q(subject)}&body=${q(body)}`;
+  if (kind === "mailto") return mt;
+  // Gmail's own "open mailto links" entry point: unlike the view=cm compose link, it keeps the draft through the sign-in page
+  return `https://mail.google.com/mail/?${acct ? `authuser=${q(acct)}&` : ""}extsrc=mailto&url=${q(mt)}`;
 }
 // Greedy split so every link stays under ~1900 characters (browser/mail-app limit)
 function mailBatches(kind, acct, addrs, subject, body, limit = 1900) {
@@ -3386,6 +3388,7 @@ function EmailMembersModal({ members, profile, onClose, showToast }) {
     const url = mailLink(kind, acct, batch, subject.trim(), body);
     if (kind === "mailto") window.open(url); else window.open(url, "_blank", "noopener,noreferrer");
   };
+  const signIn = () => window.open(`https://mail.google.com/mail/${acct ? `?authuser=${encodeURIComponent(acct)}` : ""}`, "_blank", "noopener,noreferrer");
   const copy = () => navigator.clipboard?.writeText(addrs.join(", ")).then(() => showToast(`${addrs.length} addresses copied`)).catch(() => showToast("Copy not supported", "error"));
   const pill = (on) => ({ flex: 1, background: on ? "rgba(200,160,74,0.25)" : "rgba(255,255,255,0.05)", border: on ? "1px solid rgba(200,160,74,0.6)" : "1px solid rgba(255,255,255,0.1)", borderRadius: 8, color: on ? "#C8A04A" : "#ccc", padding: "7px 4px", cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit" });
   const lbl = { display: "block", fontSize: 12, color: "#C8A04A", margin: "12px 0 6px", fontWeight: 600, letterSpacing: "0.08em", textTransform: "uppercase" };
@@ -3439,7 +3442,12 @@ function EmailMembersModal({ members, profile, onClose, showToast }) {
           <button key={k} onClick={() => setVia(k)} style={{ ...pill(via === k), fontSize: 11 }}>{l}</button>
         ))}
       </div>
-      {via === "club" && <div style={{ fontSize: 11, color: "#bbb", marginTop: 6 }}>Opens Gmail for {CLUB_GMAIL}. You need to be signed in to that account in this browser; otherwise Gmail will ask you to sign in.</div>}
+      {via !== "mailto" && (
+        <div style={{ fontSize: 11, color: "#bbb", marginTop: 6 }}>
+          Gmail must already be signed in{via === "club" ? ` to ${CLUB_GMAIL}` : ""} in this browser. If it asks you to sign in and the draft comes up empty, tap <strong>Sign in to Gmail first</strong>, then <strong>Open email</strong> again — or use <strong>Copy addresses</strong>.
+          <div><button onClick={signIn} style={{ marginTop: 6, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 8, color: "#C8A04A", padding: "6px 10px", cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}>Sign in to Gmail first ↗</button></div>
+        </div>
+      )}
 
       <div style={{ marginTop: 16 }}>
         {batches.length <= 1
