@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.22.01";
+const APP_VERSION = "2.22.03";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -3353,8 +3353,9 @@ function mailLink(kind, acct, addrs, subject, body) {
   const q = encodeURIComponent;
   const mt = `mailto:?bcc=${q(addrs.join(","))}&subject=${q(subject)}&body=${q(body)}`;
   if (kind === "mailto") return mt;
-  // Gmail's own "open mailto links" entry point: unlike the view=cm compose link, it keeps the draft through the sign-in page
-  return `https://mail.google.com/mail/?${acct ? `authuser=${q(acct)}&` : ""}extsrc=mailto&url=${q(mt)}`;
+  // Gmail app on iPhone/iPad: its own URL scheme opens a new message with everything filled in
+  if (kind === "gmailapp") return `googlegmail:///co?bcc=${q(addrs.join(","))}&subject=${q(subject)}&body=${q(body)}`;
+  return `https://mail.google.com/mail/?view=cm&fs=1${acct ? `&authuser=${q(acct)}` : ""}&bcc=${q(addrs.join(","))}&su=${q(subject)}&body=${q(body)}`;
 }
 // Greedy split so every link stays under ~1900 characters (browser/mail-app limit)
 function mailBatches(kind, acct, addrs, subject, body, limit = 1900) {
@@ -3372,21 +3373,26 @@ function EmailMembersModal({ members, profile, onClose, showToast }) {
   const [q, setQ] = useState("");
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
-  const [via, setVia] = useState("mailto");          // mailto | gmail | club
+  const [via, setVia] = useState(() => { try { const v = localStorage.getItem("emailVia"); return ["mailto","gmailapp","gmail","club"].includes(v) ? v : "mailto"; } catch { return "mailto"; } });   // mailto | gmailapp | gmail | club
+  const pickVia = v => { setVia(v); try { localStorage.setItem("emailVia", v); } catch { /* private mode */ } };
+  const isIOS = typeof navigator !== "undefined" && (/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1));
   const lastOf = n => (n || "").trim().split(" ").slice(-1)[0] || "";
   const list = [...members].sort((a, b) => lastOf(a.name).localeCompare(lastOf(b.name)) || (a.name || "").localeCompare(b.name || ""));
   const base = mode === "active" ? list.filter(m => m.isActive !== false) : mode === "all" ? list : list.filter(m => picked[m.id]);
   const seen = new Set(); const addrs = [];
   base.forEach(m => { const e = String(m.email || "").trim(); if (isMailable(e) && !seen.has(e.toLowerCase())) { seen.add(e.toLowerCase()); addrs.push(e); } });
   const noEmail = base.filter(m => !isMailable(m.email)).length;
-  const kind = via === "mailto" ? "mailto" : "gmail";
+  // Android's Gmail app is the usual handler for mailto links, so "Gmail app" uses mailto there
+  const kind = via === "mailto" ? "mailto" : via === "gmailapp" ? (isIOS ? "gmailapp" : "mailto") : "gmail";
   const acct = via === "club" ? CLUB_GMAIL : (isMailable(profile?.email) ? profile.email : "");
   const batches = mailBatches(kind, acct, addrs, subject.trim(), body);
   const shown = q.trim() ? list.filter(m => (m.name || "").toLowerCase().includes(q.trim().toLowerCase())) : list;
   const open = batch => {
     if (!subject.trim()) { showToast("Add a subject first", "error"); return; }
     const url = mailLink(kind, acct, batch, subject.trim(), body);
-    if (kind === "mailto") window.open(url); else window.open(url, "_blank", "noopener,noreferrer");
+    if (kind === "mailto") window.open(url);
+    else if (kind === "gmailapp") window.location.href = url;   // custom app links must be a direct navigation (works from a Home Screen app)
+    else window.open(url, "_blank", "noopener,noreferrer");
   };
   const signIn = () => window.open(`https://mail.google.com/mail/${acct ? `?authuser=${encodeURIComponent(acct)}` : ""}`, "_blank", "noopener,noreferrer");
   const copy = () => navigator.clipboard?.writeText(addrs.join(", ")).then(() => showToast(`${addrs.length} addresses copied`)).catch(() => showToast("Copy not supported", "error"));
@@ -3437,14 +3443,15 @@ function EmailMembersModal({ members, profile, onClose, showToast }) {
       <textarea value={body} onChange={e => setBody(e.target.value)} rows={4} placeholder="You can also write it in your mail app" aria-label="Message" maxLength={1000} style={{ width: "100%", boxSizing: "border-box", background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 8, padding: "10px 14px", color: "#fff", fontSize: 14, fontFamily: "inherit", resize: "vertical" }} />
 
       <label style={lbl}>Send with</label>
-      <div style={{ display: "flex", gap: 6 }}>
-        {[["mailto", "My mail app"], ["gmail", "My Gmail"], ["club", CLUB_GMAIL]].map(([k, l]) => (
-          <button key={k} onClick={() => setVia(k)} style={{ ...pill(via === k), fontSize: 11 }}>{l}</button>
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+        {[["mailto", "My mail app"], ["gmailapp", "Gmail app"], ["gmail", "Gmail website"], ["club", `Web: ${CLUB_GMAIL}`]].map(([k, l]) => (
+          <button key={k} onClick={() => pickVia(k)} style={{ ...pill(via === k), fontSize: 11 }}>{l}</button>
         ))}
       </div>
-      {via !== "mailto" && (
+      {via === "gmailapp" && <div style={{ fontSize: 11, color: "#bbb", marginTop: 6 }}>Opens a new message in the Gmail app. To send from {CLUB_GMAIL}, tap the From line in the message (the account must be added in the Gmail app).</div>}
+      {(via === "gmail" || via === "club") && (
         <div style={{ fontSize: 11, color: "#bbb", marginTop: 6 }}>
-          Gmail must already be signed in{via === "club" ? ` to ${CLUB_GMAIL}` : ""} in this browser. If it asks you to sign in and the draft comes up empty, tap <strong>Sign in to Gmail first</strong>, then <strong>Open email</strong> again — or use <strong>Copy addresses</strong>.
+          Gmail must already be signed in{via === "club" ? ` to ${CLUB_GMAIL}` : ""} in the same browser this app is open in (an installed app/home-screen icon does not share your Google sign-in). If the draft still comes up empty, use <strong>Copy addresses</strong> and paste them into the BCC box of a new Gmail message, or make Gmail your browser's email app and choose <strong>My mail app</strong>.
           <div><button onClick={signIn} style={{ marginTop: 6, background: "rgba(255,255,255,0.05)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 8, color: "#C8A04A", padding: "6px 10px", cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit" }}>Sign in to Gmail first ↗</button></div>
         </div>
       )}
