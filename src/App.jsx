@@ -335,7 +335,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.21.01";
+const APP_VERSION = "2.22.00";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -2636,8 +2636,9 @@ function CSVEventModal({ event, onUpload, onClose }) {
 }
 
 // ─── Students ─────────────────────────────────────────────────────────────────
-function StudentsView({ students, setStudents, trainingDays, events, showToast, db, secondaryAuth, dojoSettings, focusId, clearFocus }) {
+function StudentsView({ profile, students, setStudents, trainingDays, events, showToast, db, secondaryAuth, dojoSettings, focusId, clearFocus }) {
   const [view, setView] = useState("list"); // list | add | edit | detail | csv
+  const [emailOpen, setEmailOpen] = useState(false);
   const [selected, setSelected] = useState(null);
   useEffect(() => {   // a name tapped elsewhere in the app opens that member's info
     if (!focusId) return;
@@ -2870,10 +2871,12 @@ function StudentsView({ students, setStudents, trainingDays, events, showToast, 
         <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
           <h2 style={{margin:0,fontSize:22,fontWeight:800}}>Members ({students.filter(s=>s.isActive!==false).length} active)</h2>
           <div style={{display:"flex",gap:8}}>
+            <Btn variant="ghost" onClick={()=>setEmailOpen(true)} style={{fontSize:12,padding:"7px 12px"}}>✉ Email</Btn>
             <Btn variant="ghost" onClick={()=>setView("csv")} style={{fontSize:12,padding:"7px 12px"}}>📥 CSV</Btn>
             <Btn onClick={()=>setView("add")} style={{fontSize:12,padding:"7px 12px"}}>+ Add</Btn>
           </div>
         </div>
+        {emailOpen && <EmailMembersModal members={students} profile={profile} showToast={showToast} onClose={()=>setEmailOpen(false)} />}
         {/* Search box */}
         <div style={{position:"relative",marginBottom:12}}>
           <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="🔍 Search by name…" style={{width:"100%",background:"rgba(255,255,255,0.08)",border:"1px solid rgba(255,255,255,0.15)",borderRadius:8,padding:"9px 14px",color:"#fff",fontSize:14,fontFamily:"inherit",outline:"none",boxSizing:"border-box"}} />
@@ -3340,6 +3343,117 @@ function RankExamEntry({ student, db, showToast, setStudents, onBack }) {
 }
 
 // ─── Members View (Manager role) ─────────────────────────────────────────────
+// ─── Email members (Members / Students tab, staff only) ──────────────────────
+// Nothing is sent from the app: it opens the person's own mail app or Gmail with the addresses in BCC
+// (so members never see each other's addresses). Long lists are split into batches that fit in a link.
+const CLUB_GMAIL = "umnkarate@gmail.com";
+const MAIL_SUBJECTS = ["Club merchandise", "Club meeting", "Club get-together"];
+const isMailable = e => /^[^\s@,;<>"]+@[^\s@,;<>"]+\.[^\s@,;<>"]+$/.test(String(e || "").trim());
+function mailLink(kind, acct, addrs, subject, body) {
+  const q = encodeURIComponent;
+  if (kind === "mailto") return `mailto:?bcc=${q(addrs.join(","))}&subject=${q(subject)}&body=${q(body)}`;
+  return `https://mail.google.com/mail/?view=cm&fs=1${acct ? `&authuser=${q(acct)}` : ""}&bcc=${q(addrs.join(","))}&su=${q(subject)}&body=${q(body)}`;
+}
+// Greedy split so every link stays under ~1900 characters (browser/mail-app limit)
+function mailBatches(kind, acct, addrs, subject, body, limit = 1900) {
+  const out = []; let cur = [];
+  for (const a of addrs) {
+    if (cur.length && mailLink(kind, acct, [...cur, a], subject, body).length > limit) { out.push(cur); cur = []; }
+    cur.push(a);
+  }
+  if (cur.length) out.push(cur);
+  return out;
+}
+function EmailMembersModal({ members, profile, onClose, showToast }) {
+  const [mode, setMode] = useState("active");        // active | all | selected
+  const [picked, setPicked] = useState({});          // { [id]: true }
+  const [q, setQ] = useState("");
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+  const [via, setVia] = useState("mailto");          // mailto | gmail | club
+  const lastOf = n => (n || "").trim().split(" ").slice(-1)[0] || "";
+  const list = [...members].sort((a, b) => lastOf(a.name).localeCompare(lastOf(b.name)) || (a.name || "").localeCompare(b.name || ""));
+  const base = mode === "active" ? list.filter(m => m.isActive !== false) : mode === "all" ? list : list.filter(m => picked[m.id]);
+  const seen = new Set(); const addrs = [];
+  base.forEach(m => { const e = String(m.email || "").trim(); if (isMailable(e) && !seen.has(e.toLowerCase())) { seen.add(e.toLowerCase()); addrs.push(e); } });
+  const noEmail = base.filter(m => !isMailable(m.email)).length;
+  const kind = via === "mailto" ? "mailto" : "gmail";
+  const acct = via === "club" ? CLUB_GMAIL : (isMailable(profile?.email) ? profile.email : "");
+  const batches = mailBatches(kind, acct, addrs, subject.trim(), body);
+  const shown = q.trim() ? list.filter(m => (m.name || "").toLowerCase().includes(q.trim().toLowerCase())) : list;
+  const open = batch => {
+    if (!subject.trim()) { showToast("Add a subject first", "error"); return; }
+    const url = mailLink(kind, acct, batch, subject.trim(), body);
+    if (kind === "mailto") window.open(url); else window.open(url, "_blank", "noopener,noreferrer");
+  };
+  const copy = () => navigator.clipboard?.writeText(addrs.join(", ")).then(() => showToast(`${addrs.length} addresses copied`)).catch(() => showToast("Copy not supported", "error"));
+  const pill = (on) => ({ flex: 1, background: on ? "rgba(200,160,74,0.25)" : "rgba(255,255,255,0.05)", border: on ? "1px solid rgba(200,160,74,0.6)" : "1px solid rgba(255,255,255,0.1)", borderRadius: 8, color: on ? "#C8A04A" : "#ccc", padding: "7px 4px", cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit" });
+  const lbl = { display: "block", fontSize: 12, color: "#C8A04A", margin: "12px 0 6px", fontWeight: 600, letterSpacing: "0.08em", textTransform: "uppercase" };
+  const nActive = members.filter(m => m.isActive !== false).length;
+  return (
+    <Modal title="✉ Email members" onClose={onClose}>
+      <label style={{ ...lbl, marginTop: 0 }}>To</label>
+      <div style={{ display: "flex", gap: 6 }}>
+        {[["active", `Active (${nActive})`], ["all", `Everyone (${members.length})`], ["selected", "Selected"]].map(([k, l]) => (
+          <button key={k} onClick={() => setMode(k)} style={pill(mode === k)}>{l}</button>
+        ))}
+      </div>
+      {mode === "selected" && (
+        <div style={{ marginTop: 8 }}>
+          <input value={q} onChange={e => setQ(e.target.value)} placeholder="Search name…" aria-label="Search members" style={{ width: "100%", boxSizing: "border-box", background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 8, padding: "8px 12px", color: "#fff", fontSize: 13, fontFamily: "inherit", marginBottom: 6 }} />
+          <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+            <button onClick={() => setPicked(Object.fromEntries(list.filter(m => m.isActive !== false).map(m => [m.id, true])))} style={pill(false)}>All active</button>
+            <button onClick={() => setPicked(Object.fromEntries(list.filter(m => m.isActive === false).map(m => [m.id, true])))} style={pill(false)}>All inactive</button>
+            <button onClick={() => setPicked({})} style={pill(false)}>Clear</button>
+          </div>
+          <div style={{ maxHeight: 220, overflowY: "auto", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 8 }}>
+            {shown.map(m => {
+              const ok = isMailable(m.email);
+              return (
+                <label key={m.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "7px 10px", borderBottom: "1px solid rgba(255,255,255,0.05)", fontSize: 13, color: ok ? "#fff" : "#777", cursor: ok ? "pointer" : "not-allowed" }}>
+                  <input type="checkbox" disabled={!ok} checked={!!picked[m.id] && ok} onChange={e => setPicked(p => ({ ...p, [m.id]: e.target.checked }))} aria-label={`Select ${m.name}`} style={{ width: 18, height: 18, accentColor: "#C8A04A" }} />
+                  <span style={{ flex: 1 }}>{m.name}</span>
+                  {m.isActive === false && <span style={{ fontSize: 10, color: "#9ca3af" }}>inactive</span>}
+                  {!ok && <span style={{ fontSize: 10, color: "#f87171" }}>no email</span>}
+                </label>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      <div style={{ fontSize: 12, color: "#ddd", marginTop: 8 }}>
+        {addrs.length} recipient{addrs.length !== 1 ? "s" : ""}{noEmail ? ` · ${noEmail} without a valid email skipped` : ""} · sent as BCC, so addresses stay private
+      </div>
+
+      <label style={lbl}>Subject</label>
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 8 }}>
+        {MAIL_SUBJECTS.map(t => <button key={t} onClick={() => setSubject(t)} style={{ ...pill(subject === t), flex: "0 0 auto", padding: "5px 10px", fontSize: 11 }}>{t}</button>)}
+      </div>
+      <input value={subject} onChange={e => setSubject(e.target.value)} placeholder="Subject" aria-label="Subject" maxLength={150} style={{ width: "100%", boxSizing: "border-box", background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 8, padding: "10px 14px", color: "#fff", fontSize: 14, fontFamily: "inherit" }} />
+      <label style={lbl}>Message (optional)</label>
+      <textarea value={body} onChange={e => setBody(e.target.value)} rows={4} placeholder="You can also write it in your mail app" aria-label="Message" maxLength={1000} style={{ width: "100%", boxSizing: "border-box", background: "rgba(255,255,255,0.08)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 8, padding: "10px 14px", color: "#fff", fontSize: 14, fontFamily: "inherit", resize: "vertical" }} />
+
+      <label style={lbl}>Send with</label>
+      <div style={{ display: "flex", gap: 6 }}>
+        {[["mailto", "My mail app"], ["gmail", "My Gmail"], ["club", CLUB_GMAIL]].map(([k, l]) => (
+          <button key={k} onClick={() => setVia(k)} style={{ ...pill(via === k), fontSize: 11 }}>{l}</button>
+        ))}
+      </div>
+      {via === "club" && <div style={{ fontSize: 11, color: "#bbb", marginTop: 6 }}>Opens Gmail for {CLUB_GMAIL}. You need to be signed in to that account in this browser; otherwise Gmail will ask you to sign in.</div>}
+
+      <div style={{ marginTop: 16 }}>
+        {batches.length <= 1
+          ? <Btn disabled={!addrs.length} onClick={() => open(addrs)} style={{ width: "100%" }}>✉ Open email{addrs.length ? ` (${addrs.length})` : ""}</Btn>
+          : <div>
+              <div style={{ fontSize: 12, color: "#fde047", marginBottom: 6 }}>Too many addresses for one email — send {batches.length} batches:</div>
+              {batches.map((b, i) => <Btn key={i} onClick={() => open(b)} style={{ width: "100%", marginBottom: 6 }}>✉ Batch {i + 1} of {batches.length} ({b.length})</Btn>)}
+            </div>}
+        <Btn variant="ghost" disabled={!addrs.length} onClick={copy} style={{ width: "100%", marginTop: 6 }}>📋 Copy addresses</Btn>
+      </div>
+    </Modal>
+  );
+}
+
 function MembersView({ profile, students, setStudents, showToast, db, secondaryAuth, dojoSettings, focusId, clearFocus, openMember }) {
   const [selected, setSelected] = useState(null);
   const [inactiveCollapsed, setInactiveCollapsed] = useState(true);   // inactive members start collapsed
@@ -3353,6 +3467,7 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
   const [busy, setBusy] = useState(false);
   const [sortBy, setSortBy] = useState("last");
   const [addingNew, setAddingNew] = useState(false);
+  const [emailOpen, setEmailOpen] = useState(false);
 
   const lastName  = n => n?.trim().split(" ").slice(-1)[0]||"";
   const firstName = n => n?.trim().split(" ")[0]||"";
@@ -3511,8 +3626,12 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
     <div>
       <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:12}}>
         <h2 style={{margin:0,fontSize:22,fontWeight:800}}>Members ({students.filter(s=>s.isActive!==false).length} active)</h2>
-        <Btn onClick={()=>setAddingNew(true)} style={{fontSize:12,padding:"7px 12px"}}>+ Add</Btn>
+        <div style={{display:"flex",gap:8}}>
+          <Btn variant="ghost" onClick={()=>setEmailOpen(true)} style={{fontSize:12,padding:"7px 12px"}}>✉ Email</Btn>
+          <Btn onClick={()=>setAddingNew(true)} style={{fontSize:12,padding:"7px 12px"}}>+ Add</Btn>
+        </div>
       </div>
+      {emailOpen && <EmailMembersModal members={students} profile={profile} showToast={showToast} onClose={()=>setEmailOpen(false)} />}
       <div style={{display:"flex",gap:6,marginBottom:14}}>
         {[["last","Last Name"],["first","First Name"],["rank","Rank"]].map(([k,l])=>(
           <button key={k} onClick={()=>setSortBy(k)} style={{flex:1,background:sortBy===k?"rgba(200,160,74,0.25)":"rgba(255,255,255,0.05)",border:sortBy===k?"1px solid rgba(200,160,74,0.6)":"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:sortBy===k?"#C8A04A":"#666",padding:"6px 4px",cursor:"pointer",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>{l}</button>
