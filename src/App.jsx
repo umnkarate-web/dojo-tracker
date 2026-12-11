@@ -7,7 +7,7 @@ import {
 } from "firebase/auth";
 import {
   getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
-  collection, getDocs, serverTimestamp, runTransaction,
+  collection, getDocs, query, where, serverTimestamp, runTransaction,
   arrayUnion, arrayRemove, increment, deleteField,
 } from "firebase/firestore";
 
@@ -50,18 +50,70 @@ function splitPrivate(data) {
 
 // Save a member: private fields to userPrivate, the rest to users. Any private field is also
 // removed from the public record, so nothing lingers where everyone can read it.
-async function saveMember(db, uid, data, { create = false } = {}) {
+// ─── Audit log ────────────────────────────────────────────────────────────────
+// Every change a manager or instructor makes to a member record or an event is written to the
+// `auditLog` collection (who, when, what). A person editing their OWN record is never logged.
+// Private values (email, phone, date of birth) are not copied into the log — only "Phone changed".
+// The rules let staff add entries (stamped with their own uid and the server's clock) and nobody edit or delete them.
+let auditActor = null, auditSeq = 0;   // auditSeq keeps entries made in the same millisecond in order
+const setAuditActor = p => { auditActor = p && (p.role === "instructor" || p.role === "manager") ? { id: p.id, name: p.name || "", role: p.role } : null; };
+const auditBus = typeof EventTarget !== "undefined" ? new EventTarget() : null;
+const fmtFee = f => f?.paid ? `Paid${f.method ? ` (${f.method})` : ""}` : "Unpaid";
+const AUDIT_FIELDS = {
+  name: { label: "Name", fmt: v => v || "" },
+  role: { label: "Role", fmt: v => v || "student" },
+  beltIndex: { label: "Rank", fmt: v => BELT_LEVELS[Number(v) || 0]?.name || String(v) },
+  beltAchievedDate: { label: "Rank date", fmt: v => v || "" },
+  joinDate: { label: "Join date", fmt: v => v || "" },
+  memberStatus: { label: "Member status", fmt: v => v || "" },
+  membershipFeeType: { label: "Dues type", fmt: v => v || "" },
+  membershipFee: { label: "Dues", fmt: fmtFee },
+  aakfType: { label: "AAKF type", fmt: v => v || "" },
+  aakfFee: { label: "AAKF fee", fmt: fmtFee },
+  membershipFeeWaived: { label: "Dues waived", fmt: v => v ? "Yes" : "No" },
+  isActive: { label: "Status", fmt: v => v === false ? "Inactive" : "Active" },
+  email: { label: "Email", priv: true }, phone: { label: "Phone", priv: true }, dob: { label: "Date of birth", priv: true },
+};
+// What changed between a member record and the values about to be saved (only the fields being saved are compared)
+function auditDiff(before, after) {
+  const out = [];
+  for (const k of Object.keys(after || {})) {
+    const f = AUDIT_FIELDS[k]; if (!f) continue;
+    if (f.priv) { if (String(before?.[k] ?? "").trim() !== String(after[k] ?? "").trim()) out.push({ label: `${f.label} changed` }); continue; }
+    const a = f.fmt(before?.[k]), b = f.fmt(after[k]);
+    if (a !== b) out.push({ label: f.label, from: a, to: b });
+  }
+  return out;
+}
+async function logAudit(db, target, changes) {
+  const a = auditActor;
+  if (!a || !changes?.length) return;
+  if (target.type === "member" && target.id === a.id) return;     // people editing their own record are not logged
+  const cut = (v, n) => String(v).slice(0, n);
+  const list = changes.slice(0, 30).map(c => ({ label: cut(c.label, 60), ...(c.from != null ? { from: cut(c.from, 80) } : {}), ...(c.to != null ? { to: cut(c.to, 120) } : {}), ...(c.note ? { note: cut(c.note, 120) } : {}) }));
+  try {
+    await setDoc(doc(db, "auditLog", `${Date.now()}_${String(++auditSeq % 1e6).padStart(6, "0")}_${Math.random().toString(36).slice(2, 6)}`), {
+      targetType: target.type, targetId: target.id, targetName: cut(target.name || "", 80),
+      actorId: a.id, actorName: cut(a.name, 80), actorRole: a.role, at: serverTimestamp(), changes: list,
+    });
+    auditBus?.dispatchEvent(new Event("audit"));
+  } catch (e) { console.warn("Audit log entry not saved:", e); }   // never block the change itself
+}
+
+async function saveMember(db, uid, data, { create = false, before = null } = {}) {
   const { pub, priv } = splitPrivate(data);
   const hasPriv = Object.keys(priv).length > 0;
   if (create) {
     await setDoc(doc(db, "users", uid), pub);                      // first: the rules look up the new member's role
     if (hasPriv) await setDoc(doc(db, "userPrivate", uid), priv, { merge: true });
+    await logAudit(db, { type: "member", id: uid, name: data.name }, [{ label: "Record created" }]);
     return;
   }
   if (hasPriv) await setDoc(doc(db, "userPrivate", uid), priv, { merge: true });   // first: never lose data
   const upd = { ...pub };
   Object.keys(priv).forEach(k => { upd[k] = deleteField(); });
   if (Object.keys(upd).length) await updateDoc(doc(db, "users", uid), upd);
+  if (before) await logAudit(db, { type: "member", id: uid, name: before.name }, auditDiff(before, data));
 }
 
 // The signed-in member's own record: public fields + their private fields
@@ -335,7 +387,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.22.03";
+const APP_VERSION = "2.23.00";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -732,6 +784,7 @@ async function processRankExam(db, student, examBeltIndex, result, examDate, set
   });
 
   if (skipped) return mergedStudent;                                // nothing was written
+  if (promoted) await logAudit(db, { type: "member", id: student.id, name: student.name }, [{ label: "Rank", from: BELT_LEVELS[student.beltIndex||0]?.name, to: BELT_LEVELS[newBeltIndex]?.name, note: "rank exam" }]);
   if (showToast) {
     showToast(promoted
       ? `🎉 ${student.name} promoted to ${BELT_LEVELS[newBeltIndex]?.name}!`
@@ -1046,6 +1099,7 @@ function importTournamentRows(rows, members, existing, defaultHours) {
 function KarateAppInner() {
   const [authUser, setAuthUser] = useState(null);
   const [profile, setProfile] = useState(null);
+  useEffect(() => { setAuditActor(profile); }, [profile]);
   const [loading, setLoading] = useState(true);
   const [view, setView] = useState("dashboard");
   const [toast, setToast] = useState(null);
@@ -1947,7 +2001,7 @@ Traditional Karatedo Academy at UMN`);
                       <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>downloadRankExamCSV(ev, students, showToast, { by: sortBy, dir: sortDir })}>⬇ CSV</Btn>
                     )}
                     <Btn variant="ghost" style={{padding:"2px 8px",fontSize:10}} onClick={()=>{ setEditingEv(ev); setSubview("add"); }}>Edit</Btn>
-                    <Btn variant="danger" style={{padding:"2px 8px",fontSize:10}} onClick={async()=>{ if(!window.confirm("Delete event?"))return; await deleteDoc(doc(db,"events",ev.id)); setEvents(prev=>prev.filter(e=>e.id!==ev.id)); showToast("Event deleted"); }}>Del</Btn>
+                    <Btn variant="danger" style={{padding:"2px 8px",fontSize:10}} onClick={async()=>{ if(!window.confirm("Delete event?"))return; await deleteDoc(doc(db,"events",ev.id)); await logAudit(db,{type:"event",id:ev.id,name:ev.name},[{label:"Event deleted"}]); setEvents(prev=>prev.filter(e=>e.id!==ev.id)); showToast("Event deleted"); }}>Del</Btn>
                   </div>
                 )}
               </div>
@@ -2008,6 +2062,7 @@ Traditional Karatedo Academy at UMN`);
                 })}
               </div>
             )}
+            {(isInstructor || isManager) && <AuditLogPanel db={db} type="event" id={ev.id} />}
             </>)}
           </Card>
         );
@@ -2322,6 +2377,28 @@ function AddEventView({ existingEvent, students, setStudents, db, showToast, onS
       const regFields = regUrl ? { registrationUrl: regUrl, registrationLabel: form.regLabel.trim().slice(0,40) || "Register" } : {};
       await setDoc(doc(db,"events",evId), regUrl ? { ...evData, ...regFields } : { ...evData, registrationUrl: deleteField(), registrationLabel: deleteField() }, {merge:true});
       Object.assign(evData, regFields);
+      // Audit log: what changed on this event, plus per-member entries for exam fees marked paid/unpaid
+      const ex = existingEvent, oldP = ex?.participants || {}, ch = [];
+      if (!ex) ch.push({ label: "Event created" });
+      else {
+        if (ex.name !== evData.name) ch.push({ label: "Name", from: ex.name, to: evData.name });
+        if (ex.date !== evData.date) ch.push({ label: "Date", from: ex.date, to: evData.date });
+        if ((ex.hours || 0) !== evData.hours) ch.push({ label: "Hours", from: String(ex.hours || 0), to: String(evData.hours) });
+        if (!!ex.isCompetition !== !!evData.isCompetition) ch.push({ label: "Competition", from: ex.isCompetition ? "Yes" : "No", to: evData.isCompetition ? "Yes" : "No" });
+        if ((ex.registrationUrl || "") !== (regFields.registrationUrl || "")) ch.push({ label: !regUrl ? "Registration link removed" : ex.registrationUrl ? "Registration link changed" : "Registration link added" });
+      }
+      const ids = Object.keys(clean), added = ids.filter(u => !(u in oldP)).length, removed = Object.keys(oldP).filter(u => !(u in clean)).length;
+      if (added || removed) ch.push({ label: "Participants", to: [added && `+${added} added`, removed && `${removed} removed`].filter(Boolean).join(", ") });
+      const edited = ids.filter(u => u in oldP && JSON.stringify(oldP[u]) !== JSON.stringify(clean[u])).length;
+      if (edited) ch.push({ label: "Participant details", to: `${edited} updated` });
+      const newlyProcessed = ids.filter(u => clean[u]?.processed && !oldP[u]?.processed).length;
+      if (newlyProcessed) ch.push({ label: "Rank exam results saved", to: `${newlyProcessed} student${newlyProcessed > 1 ? "s" : ""}` });
+      await logAudit(db, { type: "event", id: evId, name: evData.name }, ch);
+      for (const u of ids) {
+        if (!!clean[u]?.examFeePaid === !!oldP[u]?.examFeePaid || (!oldP[u] && !clean[u]?.examFeePaid)) continue;
+        const m = students.find(x => x.id === u);
+        await logAudit(db, { type: "member", id: u, name: m?.name }, [{ label: `Exam fee (${evData.name})`, from: oldP[u]?.examFeePaid ? "Paid" : "Unpaid", to: clean[u]?.examFeePaid ? "Paid" : "Unpaid" }]);
+      }
       if (form.type==="rankExam") {
         const pending = Object.values(clean).filter(p=>p.attended && !p.result).length;
         showToast(failed.length
@@ -2713,7 +2790,7 @@ function StudentsView({ profile, students, setStudents, trainingDays, events, sh
         membershipFeeWaived: selected.membershipFeeWaived||false,
         isActive: selected.isActive !== false,
       };
-      await saveMember(db, selected.id, updates);
+      await saveMember(db, selected.id, updates, { before: students.find(u=>u.id===selected.id) });
       setStudents(prev=>prev.map(s=>s.id===selected.id?{...s,...updates}:s));
       showToast("✅ Member updated!");
       setView("detail");
@@ -2723,7 +2800,9 @@ function StudentsView({ profile, students, setStudents, trainingDays, events, sh
 
   const deleteStudent = async id => {
     if (!window.confirm("Delete this student?")) return;
+    const gone = students.find(x=>x.id===id);
     await deleteDoc(doc(db,"users",id));
+    await logAudit(db, { type: "member", id, name: gone?.name }, [{ label: "Record deleted" }]);
     setStudents(prev=>prev.filter(s=>s.id!==id));
     setView("list"); setSelected(null);
     showToast("Student removed");
@@ -2733,6 +2812,7 @@ function StudentsView({ profile, students, setStudents, trainingDays, events, sh
     const ni=Math.min((s.beltIndex||0)+1,BELT_LEVELS.length-1);
     const today=getLocalToday();
     await updateDoc(doc(db,"users",s.id),{beltIndex:ni,beltAchievedDate:today});
+    await logAudit(db, { type: "member", id: s.id, name: s.name }, [{ label: "Rank", from: BELT_LEVELS[s.beltIndex||0]?.name, to: BELT_LEVELS[ni]?.name, note: "promoted" }]);
     const updated={...s,beltIndex:ni,beltAchievedDate:today};
     setStudents(prev=>prev.map(u=>u.id===s.id?updated:u));
     setSelected(updated);
@@ -2797,7 +2877,7 @@ function StudentsView({ profile, students, setStudents, trainingDays, events, sh
 
         if (Object.keys(updates).length > 0) {
           try {
-            await saveMember(db, existing.id, updates);
+            await saveMember(db, existing.id, updates, { before: existing });
             setStudents(prev=>prev.map(s=>s.id===existing.id?{...s,...updates}:s));
             updated++;
           } catch(e) { errors.push(`${email}: update failed — ${e.message}`); }
@@ -3054,6 +3134,7 @@ function StudentsView({ profile, students, setStudents, trainingDays, events, sh
             {s.isActive===false && (
               <Btn variant="green" style={{fontSize:11,padding:"5px 10px"}} onClick={async()=>{
                 await updateDoc(doc(db,"users",s.id),{isActive:true});
+                await logAudit(db, { type: "member", id: s.id, name: s.name }, [{ label: "Status", from: "Inactive", to: "Active" }]);
                 const updated={...s,isActive:true};
                 setStudents(prev=>prev.map(u=>u.id===s.id?updated:u));
                 setSelected(updated);
@@ -3187,6 +3268,7 @@ function StudentsView({ profile, students, setStudents, trainingDays, events, sh
           })}
           {myEvents.length===0&&<div style={{color:"#bbb",fontSize:13}}>No events yet.</div>}
         </Card>
+        <AuditLogPanel db={db} type="member" id={s.id} />
       </div>
     );
   }
@@ -3469,6 +3551,58 @@ function EmailMembersModal({ members, profile, onClose, showToast }) {
   );
 }
 
+// Change log under a member record or an event (instructors and managers only; collapsed by default)
+function AuditLogPanel({ db, type, id }) {
+  const [rows, setRows] = useState(null);
+  const [open, setOpen] = useState(false);
+  const [all, setAll] = useState(false);
+  useEffect(() => {
+    let dead = false;
+    const load = async () => {
+      try {
+        const snap = await getDocs(query(collection(db, "auditLog"), where("targetId", "==", id)));
+        const list = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(x => x.targetType === type).sort((a, b) => b.id.localeCompare(a.id));
+        if (!dead) setRows(list);
+      } catch (e) { if (!dead) setRows([]); }
+    };
+    load();
+    auditBus?.addEventListener("audit", load);
+    return () => { dead = true; auditBus?.removeEventListener("audit", load); };
+  }, [db, type, id]);
+  const when = e => {
+    const ms = e.at?.toDate ? e.at.toDate().getTime() : e.at?.seconds ? e.at.seconds * 1000 : Number(String(e.id).split("_")[0]);
+    return isNaN(ms) ? "" : new Date(ms).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
+  };
+  const n = rows?.length ?? 0;
+  const shown = all ? rows : (rows || []).slice(0, 5);
+  return (
+    <div style={{marginTop:12,borderTop:"1px solid rgba(255,255,255,0.1)",paddingTop:8}}>
+      <div onClick={()=>setOpen(o=>!o)} role="button" aria-expanded={open} style={{display:"flex",justifyContent:"space-between",alignItems:"center",cursor:"pointer",userSelect:"none",fontSize:13,fontWeight:700,color:"#ccc"}}>
+        <span>🕘 Change log {rows ? `(${n})` : ""}</span>
+        <span style={{transition:"transform 0.2s",display:"inline-block",transform:open?"rotate(0deg)":"rotate(-90deg)"}}>⌄</span>
+      </div>
+      {open && (
+        <div style={{marginTop:6}}>
+          {!n && <div style={{fontSize:12,color:"#bbb",padding:"6px 0"}}>No changes logged yet.</div>}
+          {shown.map(e => (
+            <div key={e.id} style={{padding:"7px 0",borderBottom:"1px solid rgba(255,255,255,0.06)",fontSize:12}}>
+              <div style={{color:"#bbb"}}>{when(e)}</div>
+              <div style={{fontWeight:700}}>{e.actorName || "Unknown"} <span style={{fontSize:10,fontWeight:600,background:e.actorRole==="instructor"?"rgba(253,224,71,0.15)":"rgba(96,165,250,0.15)",color:e.actorRole==="instructor"?"#fde047":"#60a5fa",padding:"1px 7px",borderRadius:10,marginLeft:4}}>{e.actorRole}</span></div>
+              {(e.changes || []).map((c, i) => (
+                <div key={i} style={{color:"#ddd",marginTop:2}}>
+                  {c.label}{c.from != null && c.to != null ? <>: <span style={{color:"#bbb"}}>{c.from}</span> → <b>{c.to}</b></> : c.to != null ? <>: <b>{c.to}</b></> : null}
+                  {c.note && <span style={{color:"#bbb"}}> ({c.note})</span>}
+                </div>
+              ))}
+            </div>
+          ))}
+          {!all && n > 5 && <div onClick={()=>setAll(true)} role="button" style={{textAlign:"center",fontSize:12,color:"#C8A04A",padding:"8px 0",cursor:"pointer"}}>Show {n - 5} more</div>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function MembersView({ profile, students, setStudents, showToast, db, secondaryAuth, dojoSettings, focusId, clearFocus, openMember }) {
   const [selected, setSelected] = useState(null);
   const [inactiveCollapsed, setInactiveCollapsed] = useState(true);   // inactive members start collapsed
@@ -3513,7 +3647,7 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
           aakfFee: editForm.aakfFee||{paid:false,method:""},
         };
     try {
-      await saveMember(db, editForm.id, updates);
+      await saveMember(db, editForm.id, updates, { before: students.find(u=>u.id===editForm.id) });
       setStudents(prev=>prev.map(s=>s.id===editForm.id?{...s,...updates}:s));
       showToast("✅ Updated!");
       setSelected({...editForm,...updates});
@@ -3606,6 +3740,7 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
             );
           })()}
         </Card>
+        <AuditLogPanel db={db} type="member" id={s.id} />
       </div>
     );
   }
@@ -4565,6 +4700,7 @@ function VenmoImport({ students, db, setStudents, showToast, dojoSettings }) {
       const upd = { [field]: { paid: true, method: 'venmo' } };
       try {
         await updateDoc(doc(db, 'users', member.id), upd);
+        await logAudit(db, { type: "member", id: member.id, name: member.name }, [{ label: field === 'aakfFee' ? "AAKF fee" : "Dues", from: fmtFee(member[field]), to: "Paid (venmo)", note: "Venmo import" }]);
         setStudents(prev => prev.map(s => s.id === member.id ? { ...s, ...upd } : s));
         count++;
       } catch(e) { console.error('Failed to update', member.name, e); }
@@ -4737,6 +4873,7 @@ function ActivityChecker({ students, setStudents, trainingDays, events, db, show
     // Update Firestore and local state for all flagged members
     for (const s of toFlag) {
       await updateDoc(doc(db,"users",s.id), { isActive: false });
+      await logAudit(db, { type: "member", id: s.id, name: s.name }, [{ label: "Status", from: "Active", to: "Inactive", note: "flagged inactive" }]);
       setStudents(prev=>prev.map(u=>u.id===s.id?{...u,isActive:false}:u));
     }
 
