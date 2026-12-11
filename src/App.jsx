@@ -387,7 +387,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.23.00";
+const APP_VERSION = "2.23.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1910,7 +1910,11 @@ function EventsView({ events, setEvents, students, setStudents, profile, isInstr
 
   // Newest event BY DATE (list order isn't reliable: a newly added event is placed first
   // even if its date is older). Ties keep the first one found.
-  const latestId = events.reduce((best, e) => (!best || (e.date || "") > (best.date || "") ? e : best), null)?.id;
+  // Grouped by date, not list order: upcoming (today onward) soonest first, then past, most recent first
+  const byDate = dir => (a, b) => dir * String(a.date || "").localeCompare(String(b.date || ""));
+  const upcoming = events.filter(e => (e.date || "") >= today).sort(byDate(1));
+  const past = events.filter(e => (e.date || "") < today).sort(byDate(-1));
+  const latestId = (upcoming[0] || past[0])?.id;   // opens by default: the next event, else the most recent one
   const isOpen = id => (id in toggled ? toggled[id] : id === latestId);
   const toggleEvent = id => setToggled(t => ({ ...t, [id]: !(id in t ? t[id] : id === latestId) }));
 
@@ -1953,7 +1957,8 @@ Traditional Karatedo Academy at UMN`);
           </button>
         ))}
       </div>
-      {events.map(ev => {
+      {[...(upcoming.length ? [{ hdr: "Upcoming", n: upcoming.length }] : []), ...upcoming, ...(past.length ? [{ hdr: "Past", n: past.length }] : []), ...past].map(ev => {
+        if (ev.hdr) return <div key={"h-"+ev.hdr} style={{fontSize:12,fontWeight:700,color:"#C8A04A",letterSpacing:"0.08em",textTransform:"uppercase",margin:"14px 2px 8px"}}>{ev.hdr} ({ev.n})</div>;
         const count = Object.values(ev.participants||{}).filter(p=>p.attended).length;
         const myStatus = ev.participants?.[profile.id];
         const myPts = myStatus?.attended ? (parseFloat(myStatus.hoursAttended||ev.hours||0) + getParticipantPtBonus(myStatus, ev.isCompetition)) : 0;
