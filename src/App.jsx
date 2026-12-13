@@ -387,7 +387,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.24.00";
+const APP_VERSION = "2.24.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1549,10 +1549,17 @@ function DashboardView({ profile, trainingDays, events, students, isInstructor, 
       {/* Today — tap to open Check-In */}
       <div role="button" tabIndex={0} aria-label="Open Check-In" onClick={goCheckIn} onKeyDown={e=>{ if (e.key==="Enter"||e.key===" ") { e.preventDefault(); goCheckIn(); } }} style={{cursor:"pointer",marginBottom:14}}>
       <Card style={{marginBottom:0}}>
-        <div style={{fontSize:12,color:"#ccc",marginBottom:6,display:"flex",justifyContent:"space-between"}}><span>📅 Today — {today}</span><span style={{color:"#C8A04A"}}>Check-In ›</span></div>
-        {todaySession
-          ?<div><span style={{color:"#4ade80",fontWeight:700}}>✅ Session active</span><span style={{fontSize:12,color:"#ddd",marginLeft:8}}>{todaySession.attendees?.length||0} checked in</span></div>
-          :<div style={{color:"#bbb",fontSize:13}}>No session recorded yet.</div>}
+        <div style={{display:"flex",alignItems:"center",gap:14}}>
+          <div style={{flex:1,minWidth:0}}>
+            <div style={{fontSize:12,color:"#ccc",marginBottom:6}}>📅 Today — {today}</div>
+            {todaySession
+              ?<div><span style={{color:"#4ade80",fontWeight:700}}>Session active</span><span style={{fontSize:12,color:"#ddd",marginLeft:8}}>{todaySession.attendees?.length||0} checked in</span></div>
+              :<div style={{color:"#bbb",fontSize:13}}>No session recorded yet.</div>}
+            <div style={{color:"#C8A04A",fontSize:12,marginTop:4}}>Tap to check in ›</div>
+          </div>
+          {/* Big green check-in icon (the whole card is the tap target) */}
+          <div aria-hidden="true" data-testid="checkin-icon" style={{width:56,height:56,borderRadius:"50%",background:"#16a34a",boxShadow:"0 0 0 4px rgba(74,222,128,0.25)",display:"flex",alignItems:"center",justifyContent:"center",color:"#fff",fontSize:32,fontWeight:800,flexShrink:0}}>✓</div>
+        </div>
       </Card>
       </div>
 
