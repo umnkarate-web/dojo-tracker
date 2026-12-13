@@ -387,7 +387,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.23.01";
+const APP_VERSION = "2.24.00";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1154,13 +1154,13 @@ function KarateAppInner() {
   const openMember   = isStaff ? (id => { setFocusId(id); setView(isInstructor ? "students" : "members"); }) : null;
 
   const navItems = isInstructor
-    ? [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"students",label:"Students",icon:"👥"},{id:"report",label:"Reports",icon:"📊"},{id:"settings",label:"Settings",icon:"⚙️"}]
+    ? [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"students",label:"Students",icon:"👥"},{id:"report",label:"Reports",icon:"📊"},{id:"settings",label:"Settings",icon:"⚙️"}]
     : isManager
-      ? [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"members",label:"Members",icon:"👥"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}]
-      : [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"checkin",label:"Check-In",icon:"✅"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}];
+      ? [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"members",label:"Members",icon:"👥"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}]
+      : [{id:"dashboard",label:"Dashboard",icon:"⛩️"},{id:"training",label:"Training",icon:"📅"},{id:"events",label:"Events",icon:"🏆"},{id:"myrecord",label:"My Record",icon:"📋"},{id:"settings",label:"Settings",icon:"⚙️"}];
 
   const needsContact = dataLoaded && (!String(profile.phone||"").trim() || !String(profile.dob||"").trim());
-  const shared = { goCheckIn: ()=>setView("checkin"), openMember, focusId, clearFocus: ()=>setFocusId(null), profile, trainingDays, setTrainingDays, events, setEvents, students, setStudents, showToast, db, auth, secondaryAuth, isInstructor, isManager, isStaff, loadData, dojoSettings, setDojoSettings };
+  const shared = { goCheckIn: ()=>setView("training"), openMember, focusId, clearFocus: ()=>setFocusId(null), profile, trainingDays, setTrainingDays, events, setEvents, students, setStudents, showToast, db, auth, secondaryAuth, isInstructor, isManager, isStaff, loadData, dojoSettings, setDojoSettings };
 
   return (
     <div style={{minHeight:"100vh",background:"linear-gradient(160deg,#0a0a1a 0%,#12122a 50%,#0d0d20 100%)",color:"#fff",fontFamily:"'Segoe UI',system-ui,sans-serif",display:"flex",flexDirection:"column",maxWidth:480,margin:"0 auto"}}>
@@ -1181,8 +1181,7 @@ function KarateAppInner() {
         {!dataLoaded ? <Spinner /> : (
           <TabErrorBoundary tab={view} onReset={()=>setView("dashboard")}>
             {view==="dashboard" && <DashboardView {...shared} />}
-            {view==="checkin"  && <CheckInView {...shared} />}
-            {view==="training" && <TrainingDaysView {...shared} />}
+            {view==="training" && <><CheckInView {...shared} /><TrainingDaysView {...shared} /></>}
             {view==="events"   && <EventsView {...shared} />}
             {view==="students" && isInstructor && <StudentsView {...shared} />}
             {view==="members"  && isManager    && <MembersView {...shared} />}
@@ -1688,9 +1687,8 @@ function CheckInView({ profile, trainingDays, setTrainingDays, students, showToa
 
   return (
     <div>
-      <h2 style={{margin:"0 0 18px",fontSize:22,fontWeight:800}}>Training Check-In</h2>
       <Card style={{marginBottom:14}}>
-        <div style={{fontWeight:700,fontSize:15,marginBottom:4}}>📅 Today: {today}</div>
+        <div style={{fontWeight:700,fontSize:15,marginBottom:4}}>✅ Check-In · Today: {today}</div>
         <div style={{fontSize:12,color:"#ccc",marginBottom:14}}>Check-in is only available for today's session.</div>
 
         {isInstructor && (
@@ -1792,7 +1790,7 @@ function TrainingDaysView({ trainingDays, setTrainingDays, students, profile, is
 
   return (
     <div>
-      <h2 style={{margin:"0 0 18px",fontSize:22,fontWeight:800}}>Training Days</h2>
+      <h2 style={{margin:"22px 0 14px",fontSize:22,fontWeight:800}}>Training Days</h2>
       <FInput label="Filter by Month" type="month" value={filterMonth} onChange={e=>setFilterMonth(e.target.value)} />
 
       {filtered.map(td => {
