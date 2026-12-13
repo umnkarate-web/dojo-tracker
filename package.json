@@ -13,6 +13,7 @@
     "firebase": "^12.12.1",
     "react": "^19.2.5",
     "react-dom": "^19.2.5"
+    "pdf-lib": "^1.17.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
