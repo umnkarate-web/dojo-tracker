@@ -1,0 +1,150 @@
+rules_version = '2';
+
+// Dojo Tracker — Firestore rules matched to the app's roles (instructor / manager / student).
+// Role comes from users/{uid}.role. Anything not listed here is denied.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Helpers ───────────────────────────────────────────────────────────
+    function signedIn() { return request.auth != null; }
+    function myDoc()    { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function myRole()   { return signedIn() && exists(myDoc()) ? get(myDoc()).data.role : null; }
+    function isInstructor() { return myRole() == 'instructor'; }
+    function isManager()    { return myRole() == 'manager'; }
+    function isStaff()      { return isInstructor() || isManager(); }
+    function isSelf(uid)    { return signedIn() && request.auth.uid == uid; }
+    // Fields a request changes (create: all fields; update: only the ones that differ)
+    function changed()      { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    // ── Members ───────────────────────────────────────────────────────────
+    // Public member record: name, belt, role, fees… Every signed-in user loads the member list
+    // (leaderboards, check-in, event lists). Email, phone and date of birth are NOT kept here —
+    // they live in userPrivate below. (Until the one-time move in Settings is run, old records
+    // may still carry them.)
+    match /users/{uid} {
+      allow read: if signedIn();
+
+      // Instructors add anyone. Managers add members only — never instructors or managers.
+      allow create: if isInstructor()
+                    || (isManager() && request.resource.data.role == 'student');
+
+      allow update: if isInstructor()
+        // Manager: edit members' info/fees, but never an instructor or manager record,
+        // and never make anyone an instructor or manager.
+        || (isManager()
+            && resource.data.role == 'student'
+            && request.resource.data.role == 'student'
+            && changed().hasOnly(['name','email','phone','dob','joinDate','beltIndex','beltAchievedDate',
+                                  'memberStatus','membershipFeeType','membershipFee','membershipFeeWaived',
+                                  'aakfType','aakfFee','isActive','role']))
+        // A member may only REMOVE their own private fields from this public record
+        // (the app does this when it saves them to userPrivate). Nothing else.
+        || (isSelf(uid)
+            && changed().hasOnly(['email','phone','dob'])
+            && !request.resource.data.keys().hasAny(['email','phone','dob']));
+
+      allow delete: if isInstructor();
+    }
+
+    // ── Private member data: email, phone, date of birth ──────────────────
+    // Readable by instructors, managers and the member themselves — nobody else.
+    match /userPrivate/{uid} {
+      allow read: if isStaff() || isSelf(uid);
+
+      allow create, update: if isInstructor()
+        // Managers: members only, never an instructor's or another manager's details.
+        || (isManager() && exists(/databases/$(database)/documents/users/$(uid))
+            && get(/databases/$(database)/documents/users/$(uid)).data.role == 'student'
+            && request.resource.data.keys().hasOnly(['email','phone','dob']))
+        // A member: their own three fields, with sane sizes.
+        || (isSelf(uid)
+            && request.resource.data.keys().hasOnly(['email','phone','dob'])
+            && request.resource.data.get('email','').size() <= 200
+            && request.resource.data.get('phone','').size() <= 40
+            && request.resource.data.get('dob','').size() <= 10);
+
+      allow delete: if isInstructor();
+    }
+
+    // ── Training sessions ─────────────────────────────────────────────────
+    match /trainingDays/{dayId} {
+      allow read: if signedIn();
+
+      // A member may start today's session only with themselves as the sole attendee.
+      allow create: if isInstructor()
+        || (signedIn()
+            && request.resource.data.keys().hasOnly(['date','attendees','durationHours','createdAt'])
+            && request.resource.data.attendees == [request.auth.uid]);
+
+      // A member may add themselves to a session — nothing else changes, nobody is removed.
+      allow update: if isInstructor()
+        || (signedIn()
+            && changed().hasOnly(['attendees'])
+            && request.resource.data.attendees.toSet().difference(resource.data.attendees.toSet()) == [request.auth.uid].toSet()
+            && resource.data.attendees.toSet().difference(request.resource.data.attendees.toSet()).size() == 0);
+
+      allow delete: if isInstructor();
+    }
+
+    // ── Audit log — who changed what, and when ───────────────────────────────
+    // Instructors and managers can read and add entries; nobody can edit or delete one.
+    // An entry must carry the writer's own uid and role and the server's clock.
+    match /auditLog/{entryId} {
+      allow read: if isStaff();
+      allow create: if isStaff()
+                    && request.resource.data.keys().hasOnly(['targetType','targetId','targetName','actorId','actorName','actorRole','at','changes'])
+                    && request.resource.data.targetType in ['member', 'event']
+                    && request.resource.data.actorId == request.auth.uid
+                    && request.resource.data.actorRole == myRole()
+                    && request.resource.data.at == request.time
+                    && request.resource.data.changes is list
+                    && request.resource.data.changes.size() <= 30;
+      allow update, delete: if false;
+    }
+
+    // ── Dan registrations (AAKF / WTKF forms, payments, federation numbers) ─────────────────────
+    // Doc id is {uid}_{rank}. Instructors create/delete; staff edit everything except who/what rank;
+    // the member can read their own and change ONLY the form information ("info").
+    match /danRegistrations/{regId} {
+      allow read: if isStaff() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if isInstructor()
+                    && request.resource.data.keys().hasOnly(['uid','name','rank','examDate','eventId','examiners','aakfNo','wtkfNo','aakfFee','wtkfFee','sentAakf','sentWtkf','info','createdAt','updatedAt'])
+                    && regId == request.resource.data.uid + '_' + string(request.resource.data.rank)
+                    && request.resource.data.rank is int && request.resource.data.rank >= 9;
+      allow update: if (isStaff()
+                        && request.resource.data.uid == resource.data.uid
+                        && request.resource.data.rank == resource.data.rank
+                        && request.resource.data.keys().hasOnly(['uid','name','rank','examDate','eventId','examiners','aakfNo','wtkfNo','aakfFee','wtkfFee','sentAakf','sentWtkf','info','createdAt','updatedAt']))
+                    || (signedIn() && resource.data.uid == request.auth.uid
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['info','updatedAt'])
+                        && request.resource.data.info is map
+                        && request.resource.data.info.size() <= 20);
+      allow delete: if isInstructor();
+    }
+
+    // ── Events — instructors: all; managers: regular events only (no rank exams) ───────────────
+    match /events/{eventId} {
+      allow read: if signedIn();
+      // Instructors: everything. Managers: regular events only — never create, edit, convert or
+      // delete a rank examination (a missing type counts as rankExam, so unknown records stay locked).
+      allow create: if isInstructor()
+                    || (isManager() && request.resource.data.get('type', 'rankExam') != 'rankExam');
+      allow update: if isInstructor()
+                    || (isManager() && resource.data.get('type', 'rankExam') != 'rankExam'
+                                    && request.resource.data.get('type', 'rankExam') != 'rankExam');
+      allow delete: if isInstructor()
+                    || (isManager() && resource.data.get('type', 'rankExam') != 'rankExam');
+    }
+
+    // ── Dojo settings ─────────────────────────────────────────────────────
+    match /settings/{docId} {
+      allow read: if signedIn();
+      allow write: if isInstructor()
+        // Managers may change the fee schedules only.
+        || (isManager() && docId == 'dojo'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['feeSchedule','aakfFees','examFees']));
+    }
+
+    // Everything else is denied.
+  }
+}
