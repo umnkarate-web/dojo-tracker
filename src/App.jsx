@@ -7,7 +7,7 @@ import {
 } from "firebase/auth";
 import {
   getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc,
-  collection, getDocs, query, where, serverTimestamp, runTransaction,
+  collection, getDocs, addDoc, query, where, serverTimestamp, runTransaction,
   arrayUnion, arrayRemove, increment, deleteField,
 } from "firebase/firestore";
 
@@ -387,7 +387,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.25.01";
+const APP_VERSION = "2.26.00";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -1110,6 +1110,8 @@ function KarateAppInner() {
   useEffect(() => { try { window.scrollTo(0, 0); document.documentElement.scrollTop = 0; document.body.scrollTop = 0; } catch { /* no DOM */ } }, [view]);   // every tab opens at the top
   const [focusId, setFocusId] = useState(null);   // member to open in the Students / Members tab
   const [dataLoaded, setDataLoaded] = useState(false);
+  const [hasFinance, setHasFinance] = useState(false);   // Finance role: an instructor granted this member a financeAccess record
+  useEffect(() => { let on = true; setHasFinance(false); if (profile?.id) getDoc(doc(db, "financeAccess", profile.id)).then(s => { if (on) setHasFinance(s.exists()); }).catch(() => {}); return () => { on = false; }; }, [profile?.id]);
 
   const showToast = (msg, type="success") => { setToast({msg,type}); setTimeout(()=>setToast(null),3500); };
 
@@ -1187,6 +1189,7 @@ function KarateAppInner() {
             {view==="students" && isInstructor && <StudentsView {...shared} />}
             {view==="members"  && isManager    && <MembersView {...shared} />}
             {view==="report"   && isInstructor && <ReportView {...shared} dojoSettings={dojoSettings} setStudents={setStudents} />}
+            {view==="finance"  && hasFinance   && <FinanceView {...shared} />}
             {view==="myrecord" && <MyRecordView {...shared} />}
             {view==="settings" && <SettingsView {...shared} authUser={authUser} setProfile={setProfile} students={students} setStudents={setStudents} trainingDays={trainingDays} events={events} />}
           </TabErrorBoundary>
@@ -1194,7 +1197,7 @@ function KarateAppInner() {
       </div>
 
       <div style={{position:"fixed",bottom:0,left:"50%",transform:"translateX(-50%)",width:"100%",maxWidth:480,background:"rgba(10,10,26,0.95)",borderTop:"1px solid rgba(200,160,74,0.2)",display:"flex",justifyContent:"space-around",padding:"8px 0 14px",backdropFilter:"blur(10px)",zIndex:100}}>
-        {navItems.map(n=>(
+        {(hasFinance ? [...navItems.slice(0,-1),{id:"finance",label:"Finance",icon:"💵"},navItems[navItems.length-1]] : navItems).map(n=>(
           <button key={n.id} onClick={async()=>{ setView(n.id); if(n.id==="dashboard"||n.id==="training"){ try{ const snap=await getDocs(collection(db,"trainingDays")); setTrainingDays(snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>b.date?.localeCompare(a.date))); }catch(e){} } }} style={{background:"none",border:"none",color:view===n.id?"#C8A04A":"#555",display:"flex",flexDirection:"column",alignItems:"center",gap:2,cursor:"pointer",padding:"4px 6px"}}>
             <span style={{fontSize:18}}>{n.icon}</span>
             <span style={{fontSize:9,fontWeight:view===n.id?700:400}}>{n.label}</span>
@@ -3879,6 +3882,268 @@ function DanBackfillTool({ db, students, showToast }) {
   );
 }
 
+// ─── Finance tab (Treasurer / President) ─────────────────────────────────────
+// Only members holding a financeAccess/{uid} record (granted by an instructor in Settings) see this tab.
+// Bank data comes from Plaid through the /api/plaid/* server functions, and only when someone taps Refresh.
+const FIN_INCOME = ["Grant: SAO", "Grant: SSF", "Club dues", "Donations", "Other income"];
+const FIN_EXPENSE = ["Training rental", "Room rental", "Insurance", "Testing fees", "AAKF membership: club", "AAKF membership: members",
+  "North Central region registrations", "Other services", "Other events and activities"];
+const money = n => (n < 0 ? "-" : "") + "$" + Math.abs(Number(n) || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const tsDate = t => (t && t.toDate ? t.toDate() : null);
+const stampText = d => d ? d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) + ", " + d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : "never";
+async function finApi(path, body = {}) {
+  const token = await auth.currentUser.getIdToken();
+  const res = await fetch(`/api/plaid/${path}`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) { const e = new Error(j.error || "Request failed"); e.code = j.code; throw e; }
+  return j;
+}
+function loadPlaidLink() {
+  if (window.Plaid) return Promise.resolve(window.Plaid);
+  return new Promise((ok, no) => {
+    const s = document.createElement("script"); s.src = "https://cdn.plaid.com/link/v2/stable/link-initialize.js";
+    s.onload = () => ok(window.Plaid); s.onerror = () => no(new Error("Couldn't load Plaid Link")); document.head.appendChild(s);
+  });
+}
+// Forecast: only "expected" entries count. Money lands in its own month; anything overdue lands in the current month.
+function finForecast(entries, balance, today, months = 5) {
+  const [ty, tm] = today.split("-").map(Number);
+  const rows = Array.from({ length: months }, (_, k) => { const d = new Date(ty, tm - 1 + k, 1); const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; return { key, label: d.toLocaleDateString("en-US", { month: "short" }), inn: 0, out: 0, end: 0 }; });
+  for (const e of entries) {
+    if (e.status !== "expected") continue;
+    const key = e.date < today ? rows[0].key : e.date.slice(0, 7);
+    const row = rows.find(r => r.key === key); if (!row) continue;
+    if (e.type === "income") row.inn += e.amount; else row.out += e.amount;
+  }
+  let run = Number(balance) || 0, low = null;
+  for (const r of rows) { run = Math.round((run + r.inn - r.out) * 100) / 100; r.end = run; if (!low || run < low.end) low = r; }
+  return { rows, low };
+}
+function finTotals(entries) {
+  const t = {}; for (const e of entries) if (e.status === "expected") t[e.category] = (t[e.category] || 0) + e.amount; return t;
+}
+const finLog = (db, profile, text) => addDoc(collection(db, "financeLog"), { actorId: auth.currentUser.uid, actorName: profile.name || "", text: String(text).slice(0, 200), at: serverTimestamp() }).catch(() => {});
+
+function FinanceAccessCard({ db, students, profile, showToast }) {
+  const [list, setList] = useState(null);
+  const [pick, setPick] = useState("");
+  const load = useCallback(async () => { try { const s = await getDocs(collection(db, "financeAccess")); setList(s.docs.map(d => ({ id: d.id, ...d.data() }))); } catch (e) { setList([]); } }, [db]);
+  useEffect(() => { load(); }, [load]);
+  if (!list) return null;
+  const have = new Set(list.map(x => x.id));
+  const cands = students.filter(s => s.isActive !== false && !have.has(s.id)).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
+  const grant = async () => {
+    const m = students.find(s => s.id === pick); if (!m) return;
+    try { await setDoc(doc(db, "financeAccess", m.id), { uid: m.id, name: m.name || "", grantedBy: auth.currentUser.uid, at: serverTimestamp() }); await finLog(db, profile, `Finance access granted to ${m.name}`); setPick(""); showToast(`${m.name} now has Finance access`); load(); }
+    catch (e) { showToast("Couldn't grant access: " + e.message, "error"); }
+  };
+  const revoke = async x => {
+    if (!window.confirm(`Remove Finance access for ${x.name}?`)) return;
+    try { await deleteDoc(doc(db, "financeAccess", x.id)); await finLog(db, profile, `Finance access removed for ${x.name}`); showToast("Finance access removed"); load(); }
+    catch (e) { showToast("Couldn't remove: " + e.message, "error"); }
+  };
+  return (
+    <Card style={{ marginBottom: 14 }}>
+      <div style={{ fontWeight: 700, color: "#C8A04A", marginBottom: 6 }}>💵 Finance access</div>
+      <div style={{ fontSize: 12, color: "#ccc", marginBottom: 8 }}>Only these members see the Finance tab (bank balance, transactions, budget). Instructors don't see it unless they are listed here.</div>
+      {list.length === 0 && <div style={{ fontSize: 12, color: "#bbb", marginBottom: 8 }}>Nobody has access yet.</div>}
+      {list.map(x => <div key={x.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", borderTop: "1px solid rgba(255,255,255,0.08)", fontSize: 13 }}><span>{x.name}</span><button onClick={() => revoke(x)} style={{ background: "none", border: "none", color: "#f87171", cursor: "pointer", fontFamily: "inherit" }}>Remove</button></div>)}
+      <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+        <select aria-label="Member to give Finance access" value={pick} onChange={e => setPick(e.target.value)} style={{ flex: 1, background: "rgba(255,255,255,0.08)", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 8, padding: 8, fontFamily: "inherit" }}>
+          <option value="">Choose a member…</option>{cands.map(s => <option key={s.id} value={s.id} style={{ color: "#000" }}>{s.name}</option>)}
+        </select>
+        <Btn onClick={grant} disabled={!pick}>Give access</Btn>
+      </div>
+    </Card>
+  );
+}
+
+const finSel = { background: "rgba(255,255,255,0.08)", color: "#fff", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 8, padding: 9, fontFamily: "inherit", fontSize: 13, width: "100%", boxSizing: "border-box" };
+const finBtn = { background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.15)", borderRadius: 8, color: "#fff", padding: "8px 10px", cursor: "pointer", fontSize: 12, fontWeight: 700, fontFamily: "inherit" };
+const EMPTY_ENTRY = { type: "expense", category: FIN_EXPENSE[0], desc: "", date: "", amount: "", event: "", status: "expected" };
+
+function FinanceView({ db, profile, showToast }) {
+  const [meta, setMeta] = useState(undefined), [entries, setEntries] = useState([]), [txs, setTxs] = useState([]), [logs, setLogs] = useState([]);
+  const [busy, setBusy] = useState(""), [form, setForm] = useState(EMPTY_ENTRY), [editId, setEditId] = useState(null), [err, setErr] = useState("");
+  const [showAll, setShowAll] = useState(false), [showLog, setShowLog] = useState(false);
+  const today = getLocalToday();
+  const load = useCallback(async () => {
+    try {
+      const [m, e, t, l] = await Promise.all([getDoc(doc(db, "financeMeta", "bank")), getDocs(collection(db, "financeEntries")), getDocs(collection(db, "financeTransactions")), getDocs(collection(db, "financeLog"))]);
+      setMeta(m.exists() ? m.data() : {});
+      setEntries(e.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => a.date.localeCompare(b.date)));
+      setTxs(t.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => b.date.localeCompare(a.date)));
+      setLogs(l.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (tsDate(b.at)?.getTime() || 0) - (tsDate(a.at)?.getTime() || 0)).slice(0, 30));
+    } catch (e) { setMeta({}); showToast("Couldn't load Finance data: " + e.message, "error"); }
+  }, [db, showToast]);
+  useEffect(() => { load(); }, [load]);
+
+  const openLink = async (reconnect = false, receivedRedirectUri) => {
+    setBusy("link");
+    try {
+      let token = receivedRedirectUri ? localStorage.getItem("finLinkToken") : null;
+      if (!token) { token = (await finApi("link-token", { reconnect })).link_token; try { localStorage.setItem("finLinkToken", token); } catch (e) { /* storage blocked */ } }
+      const Plaid = await loadPlaidLink();
+      Plaid.create({
+        token, receivedRedirectUri,
+        onSuccess: async (pub, md) => {
+          try { try { localStorage.removeItem("finLinkToken"); } catch (e) { /* ignore */ }
+            if (reconnect) { await finApi("sync"); } else { await finApi("exchange", { public_token: pub, institution: md?.institution?.name || "" }); await finApi("sync"); }
+            showToast("Bank connected"); await load(); }
+          catch (e) { showToast(e.message, "error"); }
+          setBusy("");
+        },
+        onExit: () => setBusy(""),
+      }).open();
+    } catch (e) { showToast(e.message, "error"); setBusy(""); }
+  };
+  useEffect(() => { if (/oauth_state_id=/.test(window.location.search)) openLink(false, window.location.href); /* returning from the bank's own login page */ }, []);   // eslint-disable-line react-hooks/exhaustive-deps
+
+  const refresh = async () => {
+    setBusy("sync");
+    try { const r = await finApi("sync"); showToast(`Bank refreshed: ${r.added} new transaction${r.added === 1 ? "" : "s"}`); await load(); }
+    catch (e) { showToast(e.code === "ITEM_LOGIN_REQUIRED" ? "The bank needs you to sign in again. Tap Reconnect." : e.message, "error"); if (e.code === "ITEM_LOGIN_REQUIRED") load(); }
+    setBusy("");
+  };
+  const disconnect = async () => {
+    if (!window.confirm("Disconnect the bank? Saved transactions stay; refreshing stops until you connect again.")) return;
+    setBusy("disc"); try { await finApi("disconnect"); await load(); } catch (e) { showToast(e.message, "error"); } setBusy("");
+  };
+
+  const accounts = meta?.accounts || [];
+  const balance = accounts.reduce((s, a) => s + (Number(a.current) || 0), 0);
+  const fc = finForecast(entries, balance, today);
+  const totals = finTotals(entries);
+  const setType = type => setForm(f => ({ ...f, type, category: (type === "income" ? FIN_INCOME : FIN_EXPENSE)[0] }));
+  const saveEntry = async () => {
+    const amt = Math.round(parseFloat(form.amount) * 100) / 100;
+    if (!form.desc.trim()) return setErr("Enter a description");
+    if (!(amt > 0)) return setErr("Enter an amount above zero");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(form.date)) return setErr("Pick a date");
+    const id = editId || "e" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const old = entries.find(x => x.id === editId);
+    const data = { type: form.type, category: form.category, desc: form.desc.trim().slice(0, 120), date: form.date, amount: amt, event: form.event.trim().slice(0, 60), status: form.status, by: profile.name || "", updatedAt: serverTimestamp() };
+    if (old?.actual != null && form.status === "done") data.actual = old.actual;
+    if (old?.txId && form.status === "done") data.txId = old.txId;
+    try { await setDoc(doc(db, "financeEntries", id), data); await finLog(db, profile, `${editId ? "Edited" : "Added"} ${form.type}: ${data.desc} ${money(amt)}`); setForm(EMPTY_ENTRY); setEditId(null); setErr(""); await load(); }
+    catch (e) { setErr("Couldn't save: " + e.message); }
+  };
+  const editEntry = e => { setForm({ type: e.type, category: e.category, desc: e.desc, date: e.date, amount: String(e.amount), event: e.event || "", status: e.status }); setEditId(e.id); setErr(""); };
+  const delEntry = async e => {
+    if (!window.confirm(`Delete "${e.desc}"?`)) return;
+    try { await deleteDoc(doc(db, "financeEntries", e.id)); await finLog(db, profile, `Deleted ${e.type}: ${e.desc} ${money(e.amount)}`); await load(); } catch (x) { showToast(x.message, "error"); }
+  };
+  const link = async (tx, entryId) => {
+    try {
+      if (tx.entryId) { await updateDoc(doc(db, "financeEntries", tx.entryId), { status: "expected", actual: deleteField(), txId: deleteField(), updatedAt: serverTimestamp() }).catch(() => {}); }
+      if (entryId) { await updateDoc(doc(db, "financeEntries", entryId), { status: "done", actual: Math.abs(tx.amount), txId: tx.id, updatedAt: serverTimestamp() }); await updateDoc(doc(db, "financeTransactions", tx.id), { entryId }); }
+      else await updateDoc(doc(db, "financeTransactions", tx.id), { entryId: deleteField() });
+      await load();
+    } catch (e) { showToast("Couldn't link: " + e.message, "error"); }
+  };
+  const exportCsv = () => {
+    const q = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const lines = ["Date,Description,Amount,Pending,Linked entry", ...txs.map(t => [t.date, t.name, t.amount.toFixed(2), t.pending ? "yes" : "", entries.find(e => e.id === t.entryId)?.desc || ""].map(q).join(","))];
+    const url = URL.createObjectURL(new Blob([lines.join("\n")], { type: "text/csv" }));
+    const a = document.createElement("a"); a.href = url; a.download = `club-bank-transactions-${today}.csv`; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+  };
+
+  if (meta === undefined) return <Spinner />;
+  const open = entries.filter(e => e.status === "expected");
+  const shownTx = showAll ? txs : txs.slice(0, 15);
+  const row = { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "7px 0", borderTop: "1px solid rgba(255,255,255,0.08)", fontSize: 13 };
+  const sub = { fontSize: 11, color: "#bbb" };
+  return (
+    <div>
+      <h2 style={{ margin: "0 0 14px", fontSize: 22, fontWeight: 800 }}>Finance</h2>
+      <Card style={{ marginBottom: 14 }}>
+        {!meta.connected ? <>
+          <div style={{ fontWeight: 700, marginBottom: 6 }}>Bank not connected</div>
+          <div style={{ fontSize: 12, color: "#ccc", marginBottom: 10 }}>Connect the club's U.S. Bank account once (read-only). The account holder signs in on the bank's own page; the app never sees the bank password.</div>
+          <Btn disabled={busy === "link"} onClick={() => openLink(false)}>{busy === "link" ? "Opening…" : "Connect bank"}</Btn>
+        </> : <>
+          {accounts.map(a => <div key={a.id} style={{ marginBottom: 6 }}><div style={sub}>{meta.institution || "Bank"} · {a.name}{a.mask ? ` ····${a.mask}` : ""}</div><div style={{ fontSize: 26, fontWeight: 800 }}>{money(a.current)}</div>{a.available != null && a.available !== a.current && <div style={sub}>Available {money(a.available)}</div>}</div>)}
+          {accounts.length === 0 && <div style={{ fontSize: 13, color: "#ccc", marginBottom: 6 }}>No balance yet. Tap Refresh from bank.</div>}
+          <div style={sub}>Bank data as of {stampText(tsDate(meta.lastSyncAt))}{meta.lastSyncByName ? ` · by ${meta.lastSyncByName}` : ""}</div>
+          <div style={{ ...sub, marginBottom: 10 }}>Updates only when you tap refresh.</div>
+          <div style={{ display: "flex", gap: 6 }}>
+            {meta.needsRelogin ? <Btn disabled={!!busy} onClick={() => openLink(true)}>Reconnect bank</Btn> : <Btn disabled={!!busy} onClick={refresh}>{busy === "sync" ? "Refreshing…" : "Refresh from bank"}</Btn>}
+            <button style={finBtn} onClick={disconnect}>Disconnect</button>
+          </div>
+        </>}
+      </Card>
+
+      <Card style={{ marginBottom: 14 }}>
+        <div style={{ fontWeight: 700 }}>Cash flow forecast</div>
+        {fc.low && <div style={{ fontSize: 13, margin: "6px 0 8px", color: fc.low.end < 0 ? "#f87171" : "#4ade80" }}>{fc.low.end < 0 ? `Short by ${money(-fc.low.end)} at the lowest point (${fc.low.label}). Add dues or other income to cover it.` : `Balance stays positive. Lowest point ${money(fc.low.end)} in ${fc.low.label}.`}</div>}
+        {fc.rows.map(r => <div key={r.key} style={{ marginBottom: 8 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}><b>{r.label}</b><span style={{ color: "#bbb" }}>+{money(r.inn)} / -{money(r.out)}</span></div>
+          <div style={{ fontSize: 11, textAlign: "right", color: r.end < 0 ? "#f87171" : "#bbb" }}>End of month {money(r.end)}</div>
+        </div>)}
+        <div style={sub}>Counts only entries marked Expected. Starts from the last bank balance.</div>
+      </Card>
+
+      <Card style={{ marginBottom: 14 }}>
+        <div style={{ fontWeight: 700, marginBottom: 8 }}>{editId ? "Edit entry" : "Add entry"}</div>
+        <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+          {["income", "expense"].map(t => <button key={t} onClick={() => setType(t)} style={{ ...finBtn, flex: 1, borderColor: form.type === t ? "#C8A04A" : "rgba(255,255,255,0.15)" }}>{t === "income" ? "Income" : "Expense"}</button>)}
+        </div>
+        <div style={{ display: "grid", gap: 8 }}>
+          <select aria-label="Category" value={form.category} onChange={e => setForm(f => ({ ...f, category: e.target.value }))} style={finSel}>{(form.type === "income" ? FIN_INCOME : FIN_EXPENSE).map(c => <option key={c} style={{ color: "#000" }}>{c}</option>)}</select>
+          <input aria-label="Description" placeholder="Description" maxLength={120} value={form.desc} onChange={e => { setErr(""); setForm(f => ({ ...f, desc: e.target.value })); }} style={finSel} />
+          <div style={{ display: "flex", gap: 8 }}>
+            <input aria-label="Date" type="date" value={form.date} onChange={e => { setErr(""); setForm(f => ({ ...f, date: e.target.value })); }} style={finSel} />
+            <input aria-label="Amount" type="number" min="0" step="0.01" placeholder="Amount" value={form.amount} onChange={e => { setErr(""); setForm(f => ({ ...f, amount: e.target.value })); }} style={finSel} />
+          </div>
+          <input aria-label="Event" placeholder="Event (optional)" maxLength={60} value={form.event} onChange={e => setForm(f => ({ ...f, event: e.target.value }))} style={finSel} />
+          <select aria-label="Status" value={form.status} onChange={e => setForm(f => ({ ...f, status: e.target.value }))} style={finSel}><option value="expected" style={{ color: "#000" }}>Expected</option><option value="done" style={{ color: "#000" }}>Done (already in the bank)</option></select>
+        </div>
+        <div style={{ fontSize: 13, color: "#f87171", minHeight: 18, marginTop: 4 }}>{err}</div>
+        <div style={{ display: "flex", gap: 6 }}><Btn onClick={saveEntry} style={{ flex: 1 }}>{editId ? "Save changes" : "Add entry"}</Btn>{editId && <button style={finBtn} onClick={() => { setEditId(null); setForm(EMPTY_ENTRY); setErr(""); }}>Cancel</button>}</div>
+      </Card>
+
+      <Card style={{ marginBottom: 14 }}>
+        <div style={{ fontWeight: 700, marginBottom: 4 }}>Entries ({entries.length})</div>
+        {entries.length === 0 && <div style={{ fontSize: 12, color: "#bbb" }}>No entries yet. Add expected income and bills above to build the forecast.</div>}
+        {entries.map(e => <div key={e.id} style={row}>
+          <div style={{ minWidth: 0 }}><div>{e.desc}</div><div style={sub}>{e.date} · {e.category}{e.event ? ` · ${e.event}` : ""} · {e.status === "done" ? "Done" : "Expected"}</div></div>
+          <div style={{ textAlign: "right", whiteSpace: "nowrap" }}><div style={{ fontWeight: 700, color: e.type === "income" ? "#4ade80" : "#fff" }}>{e.type === "income" ? "+" : "-"}{money(e.amount)}</div>
+            <button onClick={() => editEntry(e)} style={{ ...sub, background: "none", border: "none", cursor: "pointer", color: "#C8A04A", fontFamily: "inherit" }}>Edit</button>
+            <button onClick={() => delEntry(e)} style={{ ...sub, background: "none", border: "none", cursor: "pointer", color: "#f87171", fontFamily: "inherit" }}>Delete</button></div>
+        </div>)}
+      </Card>
+
+      <Card style={{ marginBottom: 14 }}>
+        <div style={{ fontWeight: 700, marginBottom: 4 }}>Expected by category</div>
+        {FIN_INCOME.concat(FIN_EXPENSE).map(c => <div key={c} style={row}><span style={{ color: totals[c] ? "#fff" : "#888" }}>{c}</span><b style={{ color: FIN_INCOME.includes(c) && totals[c] ? "#4ade80" : "#fff" }}>{money(totals[c] || 0)}</b></div>)}
+      </Card>
+
+      <Card style={{ marginBottom: 14 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}><div style={{ fontWeight: 700 }}>Bank transactions</div><button style={finBtn} onClick={exportCsv} disabled={!txs.length}>Export CSV</button></div>
+        {txs.length === 0 && <div style={{ fontSize: 12, color: "#bbb", marginTop: 6 }}>No transactions yet. They appear after you refresh from the bank.</div>}
+        {shownTx.map(t => {
+          const opts = open.filter(e => (t.amount >= 0) === (e.type === "income"));
+          return <div key={t.id} style={{ ...row, alignItems: "flex-start" }}>
+            <div style={{ minWidth: 0, flex: 1 }}><div>{t.name}{t.pending ? " (pending)" : ""}</div><div style={sub}>{t.date}</div>
+              <select aria-label={`Link ${t.name} to an entry`} value={t.entryId || ""} onChange={e => link(t, e.target.value)} style={{ ...finSel, marginTop: 4, padding: 5, fontSize: 11 }}>
+                <option value="" style={{ color: "#000" }}>{t.entryId ? "Unlink entry" : "Link to an entry…"}</option>
+                {t.entryId && <option value={t.entryId} style={{ color: "#000" }}>{entries.find(e => e.id === t.entryId)?.desc || "Linked entry"}</option>}
+                {opts.map(e => <option key={e.id} value={e.id} style={{ color: "#000" }}>{e.desc} ({money(e.amount)})</option>)}
+              </select></div>
+            <b style={{ color: t.amount > 0 ? "#4ade80" : "#fff", whiteSpace: "nowrap" }}>{t.amount > 0 ? "+" : ""}{money(t.amount)}</b>
+          </div>;
+        })}
+        {txs.length > 15 && <button style={{ ...finBtn, width: "100%", marginTop: 8 }} onClick={() => setShowAll(s => !s)}>{showAll ? "Show fewer" : `Show all ${txs.length}`}</button>}
+      </Card>
+
+      <Card>
+        <button onClick={() => setShowLog(s => !s)} style={{ background: "none", border: "none", color: "#fff", fontWeight: 700, cursor: "pointer", fontFamily: "inherit", padding: 0 }}>{showLog ? "▾" : "▸"} Finance activity ({logs.length})</button>
+        {showLog && logs.map(l => <div key={l.id} style={row}><span>{l.text}</span><span style={sub}>{l.actorName} · {stampText(tsDate(l.at))}</span></div>)}
+      </Card>
+    </div>
+  );
+}
+
 // Change log under a member record or an event (instructors and managers only; collapsed by default)
 function AuditLogPanel({ db, type, id }) {
   const [rows, setRows] = useState(null);
@@ -5476,6 +5741,7 @@ function SettingsView({ profile, setProfile, authUser, db, showToast, isInstruct
       {/* Private member data move — instructor only */}
       {isInstructor && <PrivateDataMigration db={db} showToast={showToast} />}
       {isInstructor && <DanBackfillTool db={db} students={students} showToast={showToast} />}
+      {isInstructor && <FinanceAccessCard db={db} students={students} profile={profile} showToast={showToast} />}
 
       {/* Account settings */}
       <Card style={{marginBottom:14}}>
