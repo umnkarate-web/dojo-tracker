@@ -4,8 +4,19 @@ import { getAuth } from "firebase-admin/auth";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { Configuration, PlaidApi, PlaidEnvironments } from "plaid";
 
-if (!getApps().length) initializeApp({ credential: cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT)) });
-export const adb = getFirestore();
+// Never crash at load: a bad or missing secret becomes a readable CONFIG error (no secret values are ever shown).
+let setupError = "";
+export let adb;
+try {
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT;
+  if (!raw) throw new Error("FIREBASE_SERVICE_ACCOUNT is not set (Vercel > Settings > Environment Variables, Production)");
+  let sa;
+  try { sa = JSON.parse(raw); } catch { throw new Error("FIREBASE_SERVICE_ACCOUNT is not valid JSON (paste the whole downloaded key file)"); }
+  if (typeof sa.private_key === "string") sa.private_key = sa.private_key.replace(/\\n/g, "\n");
+  if (!sa.project_id || !sa.client_email || !sa.private_key) throw new Error("FIREBASE_SERVICE_ACCOUNT is missing project_id, client_email or private_key");
+  if (!getApps().length) initializeApp({ credential: cert(sa) });
+  adb = getFirestore();
+} catch (e) { setupError = String(e.message || e).slice(0, 200); }
 export { FieldValue };
 
 export const plaid = new PlaidApi(new Configuration({
@@ -17,6 +28,8 @@ export const plaid = new PlaidApi(new Configuration({
 // (a financeAccess/{uid} document that only an instructor can create).
 export async function requireFinance(req, res) {
   if (req.method !== "POST") { res.status(405).json({ error: "POST only" }); return null; }
+  if (setupError) { res.status(500).json({ error: "Server setup: " + setupError, code: "CONFIG" }); return null; }
+  if (!process.env.PLAID_CLIENT_ID || !process.env.PLAID_SECRET) { res.status(500).json({ error: "Server setup: PLAID_CLIENT_ID or PLAID_SECRET is not set", code: "CONFIG" }); return null; }
   try {
     const m = /^Bearer (.+)$/.exec(req.headers.authorization || "");
     if (!m) throw new Error("no token");
