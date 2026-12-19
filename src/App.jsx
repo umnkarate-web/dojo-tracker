@@ -297,6 +297,18 @@ function getMembershipFeeLabel(feeType) {
   return MEMBERSHIP_FEE_TYPES.find(t => t.value === feeType)?.label || feeType || "—";
 }
 
+// ── Sort by member status (used by Reports, Students and Members lists) ──────────
+// Order: student, alumni, community; a missing status counts as student; an unknown value sorts last.
+const MEMBER_STATUSES = ["student", "alumni", "community"];
+const statusRank = m => { const i = MEMBER_STATUSES.indexOf(m?.memberStatus || "student"); return i < 0 ? MEMBER_STATUSES.length : i; };
+const nameCmp = (a, b) => {   // last name, then first name (people in the same status group stay A–Z)
+  const L = n => n?.trim().split(" ").slice(-1)[0] || "", F = n => n?.trim().split(" ")[0] || "";
+  return L(a.name).localeCompare(L(b.name)) || F(a.name).localeCompare(F(b.name));
+};
+const statusCmp = (a, b, dir = 1) => dir * (statusRank(a) - statusRank(b)) || nameCmp(a, b);
+// Small tag shown on each row only while the list is sorted by status, so the groups are visible.
+const StatusTag = ({ m }) => <span style={{fontSize:10,background:"rgba(200,160,74,0.15)",color:"#C8A04A",padding:"1px 7px",borderRadius:10,fontWeight:600,textTransform:"capitalize"}}>{m.memberStatus || "student"}</span>;
+
 function getMembershipFeeAmount(feeType, dojoSettings) {
   const s = getFeeSchedule(dojoSettings);
   switch (feeType) {
@@ -387,7 +399,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.26.00";
+const APP_VERSION = "2.26.01";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -2965,6 +2977,7 @@ function StudentsView({ profile, students, setStudents, trainingDays, events, sh
     const lastName = name => name?.trim().split(" ").slice(-1)[0]||"";
     const firstName = name => name?.trim().split(" ")[0]||"";
     const sortedMembers = [...students].sort((a,b)=>{
+      if (sortBy==="status") return statusCmp(a, b, studentSortDir==="asc" ? 1 : -1);
       let cmp = 0;
       if (sortBy==="rank")       cmp = (a.beltIndex||0) - (b.beltIndex||0);
       else if (sortBy==="first") cmp = firstName(a.name).localeCompare(firstName(b.name));
@@ -2991,7 +3004,7 @@ function StudentsView({ profile, students, setStudents, trainingDays, events, sh
         </div>
         {/* Sort controls — tap active key again to toggle direction */}
         <div style={{display:"flex",gap:6,marginBottom:14}}>
-          {[["last","Last Name"],["first","First Name"],["rank","Rank"]].map(([k,l])=>(
+          {[["last","Last Name"],["first","First Name"],["rank","Rank"],["status","Status"]].map(([k,l])=>(
             <button key={k} onClick={()=>{ if(sortBy===k){setStudentSortDir(d=>d==="asc"?"desc":"asc");}else{memberListSort[1](k);setStudentSortDir("asc");} }} style={{flex:1,background:sortBy===k?"rgba(200,160,74,0.25)":"rgba(255,255,255,0.05)",border:sortBy===k?"1px solid rgba(200,160,74,0.6)":"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:sortBy===k?"#C8A04A":"#666",padding:"6px 4px",cursor:"pointer",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>
               {l}{sortBy===k?(studentSortDir==="asc"?" ↑":" ↓"):""}
             </button>
@@ -3014,6 +3027,7 @@ function StudentsView({ profile, students, setStudents, trainingDays, events, sh
                     <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:4}}>
                       <span style={{fontWeight:700,fontSize:15}}>{marker&&<span style={{color:"#C8A04A"}}>{marker}</span>}{s.name}</span>
                       {s.isActive===false&&<span style={{fontSize:10,background:"rgba(156,163,175,0.2)",color:"#9ca3af",padding:"1px 7px",borderRadius:10,fontWeight:600}}>Inactive</span>}
+                      {sortBy==="status" && <StatusTag m={s} />}
                     </div>
                     <BeltBadge beltIndex={s.beltIndex||0} />
                     <div style={{marginTop:8}}><ProgressBar percent={bi.progress} /></div>
@@ -4216,6 +4230,7 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
   const roleMarker = s => s.role==="instructor"?"** ":s.role==="manager"?"* ":"";
 
   const sorted = [...students].sort((a,b)=>{
+    if (sortBy==="status") return statusCmp(a, b);
     if (sortBy==="rank")  return (a.beltIndex||0) - (b.beltIndex||0);
     if (sortBy==="first") return firstName(a.name).localeCompare(firstName(b.name));
     return lastName(a.name).localeCompare(lastName(b.name));
@@ -4356,6 +4371,7 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
           <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:4}}>
             <span style={{fontWeight:700,fontSize:15}}>{roleMarker(s)&&<span style={{color:"#C8A04A"}}>{roleMarker(s)}</span>}{s.name}</span>
             {s.isActive===false&&<span style={{fontSize:10,background:"rgba(156,163,175,0.2)",color:"#9ca3af",padding:"1px 7px",borderRadius:10,fontWeight:600}}>Inactive</span>}
+            {sortBy==="status" && <StatusTag m={s} />}
           </div>
           <BeltBadge beltIndex={s.beltIndex||0} />
         </div>
@@ -4377,7 +4393,7 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
       </div>
       {emailOpen && <EmailMembersModal members={students} profile={profile} showToast={showToast} onClose={()=>setEmailOpen(false)} />}
       <div style={{display:"flex",gap:6,marginBottom:14}}>
-        {[["last","Last Name"],["first","First Name"],["rank","Rank"]].map(([k,l])=>(
+        {[["last","Last Name"],["first","First Name"],["rank","Rank"],["status","Status"]].map(([k,l])=>(
           <button key={k} onClick={()=>setSortBy(k)} style={{flex:1,background:sortBy===k?"rgba(200,160,74,0.25)":"rgba(255,255,255,0.05)",border:sortBy===k?"1px solid rgba(200,160,74,0.6)":"1px solid rgba(255,255,255,0.1)",borderRadius:8,color:sortBy===k?"#C8A04A":"#666",padding:"6px 4px",cursor:"pointer",fontSize:11,fontWeight:700,fontFamily:"inherit"}}>{l}</button>
         ))}
       </div>
@@ -4598,16 +4614,19 @@ function ReportView({ students, trainingDays, events, dojoSettings, setStudents,
     ? allRows.filter(r=>r.name?.toLowerCase().includes(search.toLowerCase()))
     : allRows;
 
+  // Every comparator is written low→high; "asc" keeps that order, "desc" reverses it.
+  const dirMul = sortDir==="asc" ? 1 : -1;
   const sorted = [...filtered].sort((a,b)=>{
+    if (sortBy==="status") return statusCmp(a, b, dirMul);
     let cmp = 0;
-    if (sortBy==="points") cmp = b.periodPts - a.periodPts;   // uses active period
-    else if (sortBy==="rank")  cmp = (b.beltIndex||0) - (a.beltIndex||0);
+    if (sortBy==="points") cmp = a.periodPts - b.periodPts;   // uses active period
+    else if (sortBy==="rank")  cmp = (a.beltIndex||0) - (b.beltIndex||0);
     else if (sortBy==="last")  cmp = lastName(a.name).localeCompare(lastName(b.name));
     else if (sortBy==="first") cmp = firstName(a.name).localeCompare(firstName(b.name));
-    return sortDir==="asc" ? -cmp : cmp;
+    return dirMul * cmp;
   });
 
-  const SORT_OPTS = [["points","Points"],["last","Last Name"],["first","First Name"],["rank","Rank"]];
+  const SORT_OPTS = [["points","Points"],["last","Last Name"],["first","First Name"],["rank","Rank"],["status","Status"]];
 
   // Build a CSV row for one member
   const memberToCSV = r => {
@@ -4799,6 +4818,7 @@ Traditional Karatedo Academy at UMN`);
                     <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:4}}>
                       {!selectMode&&showRank&&<span style={{color:i<3?"#C8A04A":"#bbb",fontWeight:800}}>#{i+1}</span>}
                       <span style={{fontWeight:700}}>{selectMode ? r.name : <NameLink id={r.id} openMember={openMember}>{r.name}</NameLink>}</span>
+                      {sortBy==="status" && <StatusTag m={r} />}
                     </div>
                     <BeltBadge beltIndex={r.beltIndex||0} />
                   </div>
