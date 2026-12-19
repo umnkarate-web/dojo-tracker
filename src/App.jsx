@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, Component } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, Component } from "react";
 import { initializeApp } from "firebase/app";
 import {
   getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged,
@@ -306,8 +306,38 @@ const nameCmp = (a, b) => {   // last name, then first name (people in the same 
   return L(a.name).localeCompare(L(b.name)) || F(a.name).localeCompare(F(b.name));
 };
 const statusCmp = (a, b, dir = 1) => dir * (statusRank(a) - statusRank(b)) || nameCmp(a, b);
-// Small tag shown on each row only while the list is sorted by status, so the groups are visible.
-const StatusTag = ({ m }) => <span style={{fontSize:10,background:"rgba(200,160,74,0.15)",color:"#C8A04A",padding:"1px 7px",borderRadius:10,fontWeight:600,textTransform:"capitalize"}}>{m.memberStatus || "student"}</span>;
+// While sorted by status the list is split into labelled groups with a count, e.g. "Students (8)".
+// `list` is already sorted by status; render(member, indexInWholeList) draws one row.
+const STATUS_GROUP_LABEL = { student: "Students", alumni: "Alumni", community: "Community", other: "Other" };
+const renderStatusGroups = (list, render) => {
+  const groups = [];
+  list.forEach(m => {
+    const raw = m.memberStatus || "student", k = MEMBER_STATUSES.includes(raw) ? raw : "other", g = groups[groups.length - 1];
+    if (g && g.k === k) g.items.push(m); else groups.push({ k, items: [m] });
+  });
+  let start = 0; groups.forEach(g => { g.start = start; start += g.items.length; });
+  return groups.map(g => (
+    <div key={g.k}>
+      <div style={{fontSize:11,color:"#C8A04A",fontWeight:700,letterSpacing:"0.08em",textTransform:"uppercase",margin:"4px 0 8px"}}>{STATUS_GROUP_LABEL[g.k]} ({g.items.length})</div>
+      {g.items.map((m, j) => render(m, g.start + j))}
+    </div>
+  ));
+};
+
+// Remember where the member list was scrolled while one member's page is open, and jump back there.
+// The browser window is what scrolls. The member page itself always opens at the top.
+function useListScroll(showingList) {
+  const pos = useRef(0), live = useRef(showingList);
+  useEffect(() => {
+    const on = () => { if (live.current) pos.current = window.scrollY; };
+    window.addEventListener("scroll", on, { passive: true });
+    return () => window.removeEventListener("scroll", on);
+  }, []);
+  useLayoutEffect(() => {
+    live.current = showingList;   // runs right after the page changes and before the browser reports any scroll, so the list shrinking is not recorded
+    try { window.scrollTo(0, showingList ? pos.current : 0); } catch { /* no DOM */ }
+  }, [showingList]);
+}
 
 function getMembershipFeeAmount(feeType, dojoSettings) {
   const s = getFeeSchedule(dojoSettings);
@@ -399,7 +429,7 @@ function getParticipantPtBonus(p, isCompetition) {
   }, 0);
 }
 const DOJO_NAME = "Traditional Karatedo Academy at UMN";
-const APP_VERSION = "2.26.01";
+const APP_VERSION = "2.27.00";
 
 // ─── Rank Code System ─────────────────────────────────────────────────────────
 // Each belt level has a short code used in rank exams
@@ -2754,6 +2784,7 @@ function CSVEventModal({ event, onUpload, onClose }) {
 // ─── Students ─────────────────────────────────────────────────────────────────
 function StudentsView({ profile, students, setStudents, trainingDays, events, showToast, db, secondaryAuth, dojoSettings, focusId, clearFocus }) {
   const [view, setView] = useState("list"); // list | add | edit | detail | csv
+  useListScroll(view === "list");
   const [emailOpen, setEmailOpen] = useState(false);
   const [selected, setSelected] = useState(null);
   useEffect(() => {   // a name tapped elsewhere in the app opens that member's info
@@ -3027,7 +3058,6 @@ function StudentsView({ profile, students, setStudents, trainingDays, events, sh
                     <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:4}}>
                       <span style={{fontWeight:700,fontSize:15}}>{marker&&<span style={{color:"#C8A04A"}}>{marker}</span>}{s.name}</span>
                       {s.isActive===false&&<span style={{fontSize:10,background:"rgba(156,163,175,0.2)",color:"#9ca3af",padding:"1px 7px",borderRadius:10,fontWeight:600}}>Inactive</span>}
-                      {sortBy==="status" && <StatusTag m={s} />}
                     </div>
                     <BeltBadge beltIndex={s.beltIndex||0} />
                     <div style={{marginTop:8}}><ProgressBar percent={bi.progress} /></div>
@@ -3046,11 +3076,11 @@ function StudentsView({ profile, students, setStudents, trainingDays, events, sh
           return (<>
             {active.length>0&&<>
               <SectionHeader label="● Active" count={active.length} color="#4ade80" collapsed={activeCollapsed} onToggle={()=>setActiveCollapsed(c=>!c)} />
-              {!activeCollapsed && active.map(renderCard)}
+              {!activeCollapsed && (sortBy==="status" ? renderStatusGroups(active, renderCard) : active.map(renderCard))}
             </>}
             {inactive.length>0&&<>
               <SectionHeader label="○ Inactive" count={inactive.length} color="#9ca3af" collapsed={inactiveCollapsed} onToggle={()=>setInactiveCollapsed(c=>!c)} />
-              {!inactiveCollapsed && inactive.map(renderCard)}
+              {!inactiveCollapsed && (sortBy==="status" ? renderStatusGroups(inactive, renderCard) : inactive.map(renderCard))}
             </>}
             {students.length===0&&<div style={{color:"#bbb",textAlign:"center",marginTop:40}}>No members yet.</div>}
           </>);
@@ -4223,6 +4253,7 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
   const [busy, setBusy] = useState(false);
   const [sortBy, setSortBy] = useState("last");
   const [addingNew, setAddingNew] = useState(false);
+  useListScroll(!selected && !addingNew);
   const [emailOpen, setEmailOpen] = useState(false);
 
   const lastName  = n => n?.trim().split(" ").slice(-1)[0]||"";
@@ -4371,7 +4402,6 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
           <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:4}}>
             <span style={{fontWeight:700,fontSize:15}}>{roleMarker(s)&&<span style={{color:"#C8A04A"}}>{roleMarker(s)}</span>}{s.name}</span>
             {s.isActive===false&&<span style={{fontSize:10,background:"rgba(156,163,175,0.2)",color:"#9ca3af",padding:"1px 7px",borderRadius:10,fontWeight:600}}>Inactive</span>}
-            {sortBy==="status" && <StatusTag m={s} />}
           </div>
           <BeltBadge beltIndex={s.beltIndex||0} />
         </div>
@@ -4399,13 +4429,13 @@ function MembersView({ profile, students, setStudents, showToast, db, secondaryA
       </div>
       <div style={{fontSize:11,color:"#bbb",marginBottom:10}}>** Instructor &nbsp;· &nbsp;* Manager</div>
       {nonPayingSection}
-      {active.length>0&&<><div style={{fontSize:11,color:"#4ade80",fontWeight:700,letterSpacing:"0.1em",textTransform:"uppercase",marginBottom:8}}>● Active ({active.length})</div>{active.map(renderCard)}</>}
+      {active.length>0&&<><div style={{fontSize:11,color:"#4ade80",fontWeight:700,letterSpacing:"0.1em",textTransform:"uppercase",marginBottom:8}}>● Active ({active.length})</div>{sortBy==="status" ? renderStatusGroups(active, renderCard) : active.map(renderCard)}</>}
       {inactive.length>0&&<>
         <div onClick={()=>setInactiveCollapsed(c=>!c)} style={{display:"flex",justifyContent:"space-between",alignItems:"center",cursor:"pointer",userSelect:"none",padding:"6px 0",margin:"10px 0 0",marginBottom:inactiveCollapsed?0:8}}>
           <div style={{fontSize:11,color:"#9ca3af",fontWeight:700,letterSpacing:"0.1em",textTransform:"uppercase"}}>○ Inactive ({inactive.length})</div>
           <span style={{color:"#9ca3af",fontSize:14,transition:"transform 0.2s",display:"inline-block",transform:inactiveCollapsed?"rotate(-90deg)":"rotate(0deg)"}}>⌄</span>
         </div>
-        {!inactiveCollapsed && inactive.map(renderCard)}
+        {!inactiveCollapsed && (sortBy==="status" ? renderStatusGroups(inactive, renderCard) : inactive.map(renderCard))}
       </>}
       {students.length===0&&<div style={{color:"#bbb",textAlign:"center",marginTop:40}}>No members yet.</div>}
     </div>
@@ -4818,7 +4848,6 @@ Traditional Karatedo Academy at UMN`);
                     <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:4}}>
                       {!selectMode&&showRank&&<span style={{color:i<3?"#C8A04A":"#bbb",fontWeight:800}}>#{i+1}</span>}
                       <span style={{fontWeight:700}}>{selectMode ? r.name : <NameLink id={r.id} openMember={openMember}>{r.name}</NameLink>}</span>
-                      {sortBy==="status" && <StatusTag m={r} />}
                     </div>
                     <BeltBadge beltIndex={r.beltIndex||0} />
                   </div>
@@ -4862,12 +4891,12 @@ Traditional Karatedo Academy at UMN`);
         return (<>
           {activeRows.length > 0 && (<>
             <SectionHeader label="● Active" count={activeRows.length} color="#4ade80" collapsed={activeCollapsed} onToggle={()=>setActiveCollapsed(c=>!c)} />
-            {!activeCollapsed && activeRows.map((r,i) => renderReportCard(r,i,true))}
+            {!activeCollapsed && (sortBy==="status" ? renderStatusGroups(activeRows, (r,i)=>renderReportCard(r,i,true)) : activeRows.map((r,i) => renderReportCard(r,i,true)))}
           </>)}
           {inactiveRows.length > 0 && (<>
             <div style={{paddingTop:activeRows.length>0&&!activeCollapsed?14:0,marginTop:activeRows.length>0?8:0,borderTop:activeRows.length>0?"1px solid rgba(255,255,255,0.08)":"none"}}>
               <SectionHeader label="○ Inactive" count={inactiveRows.length} color="#9ca3af" collapsed={inactiveCollapsed} onToggle={()=>setInactiveCollapsed(c=>!c)} />
-              {!inactiveCollapsed && inactiveRows.map((r,i) => renderReportCard(r,i,false))}
+              {!inactiveCollapsed && (sortBy==="status" ? renderStatusGroups(inactiveRows, (r,i)=>renderReportCard(r,i,false)) : inactiveRows.map((r,i) => renderReportCard(r,i,false)))}
             </div>
           </>)}
           {sorted.length===0&&<div style={{color:"#bbb",textAlign:"center",marginTop:40}}>{search?"No members match your search.":"No members yet."}</div>}
